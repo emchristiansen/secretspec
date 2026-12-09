@@ -154,8 +154,7 @@ SecretSpec 0.22 improves cleanup for secret files. The release also includes pro
   failing. Other references keep using `op read` and `op inject`.
 
 - 1Password Secure Notes written by `secretspec set` and `secretspec import`
-  now conceal the `value` field in the 1Password app. Updating a secret also
-  conceals a text `value` field stored by an earlier version.
+  now conceal the `value` field in the 1Password app.
 
 - Undeclared secrets in `set`, `delete`, and `cache clear NAME` now report the
   profile and available secrets without a duplicated "Secret ... not found"
