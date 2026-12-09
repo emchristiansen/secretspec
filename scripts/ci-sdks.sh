@@ -42,6 +42,8 @@ esac
 # Runtime-dlopen contract (SDKs not yet migrated to static linking still use it).
 export SECRETSPEC_FFI_LIB="$target_dir/debug/$lib_name"
 export SECRETSPEC_BIN="$target_dir/debug/secretspec"
+# Keep schema code generation on the matching freshly built CLI.
+export PATH="$target_dir/debug:$PATH"
 
 # Raw linker flags for the legs that do not call pkg-config. A Rust staticlib
 # does not carry its own native dependency closure; NEVER hardcode this list --
@@ -191,6 +193,20 @@ run_jvm() {
   ( cd secretspec-jvm && ./gradlew build )
 }
 
+run_elixir() {
+  echo "==> Elixir"
+  (
+    cd secretspec-ex
+    mix local.hex --force
+    mix local.rebar --force
+    mix deps.get
+    # Each fake resolver starts another BEAM VM. Keep their scheduler counts
+    # small and run test modules serially on the shared CI runner.
+    ERL_FLAGS="+S 1:1 +SDcpu 1 +SDio 1${ERL_FLAGS:+ $ERL_FLAGS}" \
+      mix test --max-cases 1
+  )
+}
+
 run_php() {
   echo "==> PHP"
   # The PHP SDK has two native backends over the same resolver; exercise both.
@@ -250,6 +266,14 @@ for index in "${!suite_pids[@]}"; do
     failed_suites+=("${suite_names[$index]}")
   fi
 done
+
+# Resolver startup tests have short wall-clock deadlines. Run Elixir after
+# the other language builds finish so they cannot starve its child VMs.
+elixir_index="${#suite_pids[@]}"
+start_suite Elixir run_elixir
+if ! wait "${suite_pids[$elixir_index]}"; then
+  failed_suites+=("Elixir")
+fi
 
 for index in "${!suite_logs[@]}"; do
   echo "::group::${suite_names[$index]} SDK"

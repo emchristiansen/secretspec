@@ -201,18 +201,59 @@ impl PlannedSecret {
         self.secret.config.as_path.unwrap_or(false)
     }
 
-    /// Optional encoding applied at the storage boundary.
+    /// The codec used wherever this value must be text: the declared
+    /// `encoding`, or the type registry's default for a binary value. For a
+    /// provider-backed secret that is the storage and cache boundary; for a
+    /// binary value it is also the inline exposure when `as_path` is off.
     pub(crate) fn encoding(&self) -> Option<SecretEncoding> {
-        self.secret.config.encoding
+        self.secret.config.effective_encoding()
     }
 
-    /// Optional structured extraction applied at the storage boundary.
+    /// Optional structured extraction applied at the storage boundary or to
+    /// the `from` source's text.
     pub(crate) fn extract(&self) -> Option<&SecretExtract> {
         self.secret.config.extract.as_ref()
     }
 
     pub(crate) fn is_composed(&self) -> bool {
         self.secret.composition.is_some()
+    }
+
+    /// The declared secret this value is converted or selected from.
+    pub(crate) fn from(&self) -> Option<&str> {
+        self.secret.config.from.as_deref()
+    }
+
+    /// Whether the value is produced by the executor from other declared
+    /// secrets rather than read from a store.
+    pub(crate) fn is_derived(&self) -> bool {
+        self.is_composed() || self.from().is_some()
+    }
+
+    /// Whether this is a provider-backed registry type whose stored value is
+    /// decoded and validated by the type contract, possibly with credentials,
+    /// once every dependency has resolved.
+    pub(crate) fn is_typed_stored(&self) -> bool {
+        self.from().is_none()
+            && self
+                .secret
+                .config
+                .typed_contract()
+                .is_some_and(|contract| contract.is_stored())
+    }
+
+    /// Every declared secret that must resolve before this one.
+    pub(crate) fn dependencies(&self) -> Vec<&str> {
+        self.secret.dependencies()
+    }
+
+    /// The declared secret bound to a credential role, if any.
+    pub(crate) fn credential(&self, role: &str) -> Option<&str> {
+        self.secret
+            .config
+            .credential_secrets()
+            .find(|(bound_role, _)| *bound_role == role)
+            .map(|(_, credential)| credential)
     }
 
     /// The parsed derived-value template, for composed secrets.
@@ -461,9 +502,9 @@ impl Secrets {
         override_spec: &Option<String>,
     ) -> Result<PlannedSecret> {
         self.validate_scoped_refs(&name, &secret.config)?;
-        // A composed secret's value is derived by the executor, so it routes
+        // A derived secret's value is produced by the executor, so it routes
         // to no store, including an explicit `--provider` override.
-        let route = if secret.composition.is_some() {
+        let route = if secret.composition.is_some() || secret.config.from.is_some() {
             None
         } else {
             Some(self.route_for(&secret.config, override_spec)?)
@@ -711,6 +752,15 @@ impl Secrets {
             (alias.fallback().to_vec(), source_uris)
         };
         let cache_uri = self.resolve_one_provider(cache.provider())?;
+        // SOPS deletion can reveal an older layout's copy. Supporting direct
+        // deletion does not yet make those fallback reads safe for caching.
+        if crate::provider::provider_display_name_for_spec(&cache_uri) == "sops" {
+            return Err(SecretSpecError::ProviderOperationFailed(format!(
+                "cached provider alias '{name}' uses SOPS for its cache; SOPS caches are not \
+                 supported because deleting a key can expose an older copy. Use a different \
+                 cache provider."
+            )));
+        }
         self.validate_credential_sources(cache.provider())?;
 
         let source_identities = source_uris
@@ -774,7 +824,11 @@ impl Secrets {
                  so its entries could never be invalidated. Cache into an external provider \
                  advertising `provider.delete`, or one of: {supported}.",
                 uri = crate::audit::redact_uri_strict(&cache_uri),
-                supported = crate::provider::deleting_provider_names().join(", "),
+                supported = crate::provider::deleting_provider_names()
+                    .into_iter()
+                    .filter(|provider| *provider != "sops")
+                    .collect::<Vec<_>>()
+                    .join(", "),
             )));
         }
 
@@ -1862,6 +1916,30 @@ mod tests {
             scoped_ref_cache_fingerprint(separate_field),
             "different scoped-ref coordinates must not collide through display rendering"
         );
+    }
+
+    #[test]
+    fn sops_caches_are_rejected_during_planning() {
+        let _env = scrub_resolution_env();
+        for cache in [
+            "sops",
+            "sops://cache.enc.yaml",
+            "sops://{project}/{profile}.enc.yaml",
+            "local",
+        ] {
+            let spec = cached_spec_with(
+                vec!["myprovider"],
+                &[
+                    ("local", ProviderAlias::from("sops://cache.enc.yaml")),
+                    ("myprovider", cached_alias(&["env://"], cache, "8h")),
+                ],
+            );
+            let message = spec.build_plan(None).unwrap_err().to_string();
+            assert!(
+                message.contains("SOPS caches are not supported"),
+                "{cache}: {message}"
+            );
+        }
     }
 
     #[test]

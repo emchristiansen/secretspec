@@ -81,7 +81,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: 24
         cache: npm
@@ -126,7 +126,7 @@ jobs:
         rustup toolchain install
         rustup component add rustfmt clippy
     - name: Cache Rust builds
-      uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
       with:
         key: ${{ matrix.os }}
     # libsecretspec-resolver takes yyjson from the system rather than vendoring
@@ -187,7 +187,7 @@ jobs:
     - name: Install Rust
       run: rustup toolchain install --profile minimal
     - name: Cache Rust builds
-      uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
     - name: Check each provider feature standalone
       run: |
         set -euo pipefail
@@ -196,6 +196,18 @@ jobs:
           cargo check --package secretspec --no-default-features --features "$feature"
           echo "::endgroup::"
         done
+    - name: Check KeePass with AES 0.8 in a downstream lockfile
+      shell: bash
+      run: |
+        set -euo pipefail
+        consumer="$(mktemp -d)"
+        trap 'rm -rf "$consumer"' EXIT
+        cargo init --quiet --lib --vcs none --name secretspec-kdbx-consumer "$consumer"
+        manifest="$consumer/Cargo.toml"
+        cargo add --manifest-path "$manifest" 'aes@=0.8.4'
+        cargo add --manifest-path "$manifest" --path "$GITHUB_WORKSPACE/secretspec" \
+          --no-default-features --features kdbx
+        CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo check --locked --manifest-path "$manifest"
 
   package:
     needs: changes
@@ -245,7 +257,7 @@ jobs:
     - name: Install Rust
       run: rustup toolchain install --profile minimal
     - name: Cache Rust builds
-      uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
     # This runner has no pkg-config, so the script also exports the explicit
     # YYJSON_INCLUDE_DIR / YYJSON_LIB_DIR pair that the conformance build script
     # falls back to.

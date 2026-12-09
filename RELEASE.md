@@ -33,7 +33,88 @@ Before tagging 0.20:
 The detailed compatibility matrix is maintained in
 [`libsecretspec/README.md`](libsecretspec/README.md).
 
+## SecretSpec 0.22 X.509 dependency release
+
+The X.509 backend uses `p12-keystore` 0.4.1 from crates.io, which includes the
+[Unicode certificate-label fix](https://github.com/ancwrd1/p12-keystore/pull/14)
+and the bag-preserving archive API. The minimum dependency version is 0.4.1,
+so packaged crates retain both fixes without a Git override.
+Before publishing 0.22:
+
+1. Align the workspace `secretspec-ipc` dependency with the release version
+   and publish that crate before `secretspec`, as `publish.yml` already does.
+   Current `main` uses `secretspec_ipc::MAX_JSON_INTEGER`, which the published
+   0.21.1 IPC crate does not provide. Package verification against that older
+   registry crate fails even though the archive API is available.
+2. Run the Rust tests, SDK CI, Unicode-subject interoperability checks, and
+   `cargo package -p secretspec` with the published dependencies. Verify the
+   packaged manifest resolves the fixed registry version without a Git override.
+3. Keep the documented BMP password restriction until
+   [RustCrypto/formats#2477](https://github.com/RustCrypto/formats/pull/2477)
+   ships and the `pkcs12` dependency resolves to that release. Then add
+   supplementary-Unicode interoperability coverage before lifting the check.
+
+The OpenSSL-generated test archives live in `secretspec/tests/fixtures/x509`.
+They allow the Rust test suite to check imports without compiling OpenSSL.
+
+## Installer gateway
+
+`install.secretspec.dev` uses a Scarf file package to redirect to cargo-dist's
+published installer assets. Configure these routes on that domain:
+
+| Incoming path | Outgoing URL |
+| --- | --- |
+| `/` | `https://github.com/cachix/secretspec/releases/latest/download/secretspec-installer.sh` |
+| `/v{version}` | `https://github.com/cachix/secretspec/releases/download/v{version}/secretspec-installer.sh` |
+
+The `version` variable is the release version without a leading `v`, for
+example `0.21.1`. The incoming pattern supplies the literal `v` prefix, so the
+public URL is `/v0.21.1`. Replace the old `/{version}` pattern rather than keeping
+both: the old pattern can match `/` with an empty version and interfere with the
+latest-release redirect. The literal prefix prevents that overlap.
+
+Scarf substitutes the captured version into the GitHub release URL. The selected
+release's installer retains its own platform detection, checksums, updater, and
+receipt. No installer rewriting or cargo-dist workflow customization is needed.
+
+Before publishing documentation for the versioned URL, activate the Scarf
+route and verify both redirects:
+
+```bash
+curl -fsSI https://install.secretspec.dev/
+curl -fsSI https://install.secretspec.dev/v0.21.1
+```
+
+The first must still redirect to `releases/latest/download`; the second must
+redirect to `releases/download/v0.21.1/secretspec-installer.sh`. Also verify that
+the selected URL serves the same installer as the direct GitHub release URL.
+A version without an installer asset must fail rather than install latest.
+
 ## After every release
+
+### Container image (0.22+)
+
+Starting with 0.22, cargo-dist calls `publish-container.yml` after hosting a
+stable release. The workflow verifies the checksums of the existing musl
+archives, tests `/secretspec --version` on amd64 and arm64, and publishes one
+multi-platform image to `ghcr.io/cachix/secretspec:X.Y.Z`. Prereleases are
+skipped. There are no floating tags. The scratch image contains only
+`/secretspec`; users copy it into their application image.
+
+The publisher uses `GITHUB_TOKEN` with `contents: read` and `packages: write`.
+After the first publication, verify that the GHCR package has public visibility
+so users can pull it without authentication. Check both platforms:
+
+```bash
+docker run --rm --platform linux/amd64 ghcr.io/cachix/secretspec:X.Y.Z --version
+docker run --rm --platform linux/arm64 ghcr.io/cachix/secretspec:X.Y.Z --version
+```
+
+If publication fails after the GitHub Release is created, rerun the failed
+container job in the Release workflow. Keep its cargo-dist hook and permissions
+in `dist-workspace.toml`, then regenerate CI with `dist generate --mode ci`.
+
+### Nixpkgs
 
 Once the release artifacts are available, update the `secretspec` package in
 Nixpkgs. From a Nixpkgs checkout, let `nix-update` update the crate source and
@@ -117,6 +198,32 @@ immediately after setup; release automation does not use or store one. Every
 release from here publishes via OIDC. `napi pre-publish` skips a platform
 package version that is already present, so the manually bootstrapped 0.20
 musl packages do not make the tag workflow fail.
+
+### Hex (Elixir)
+
+The `secretspec` package was first published as 0.22.0. Subsequent tags run
+`elixir-publish.yml`, which tests the SDK before publishing the package and
+versioned docs through [Hex Workload Identity](https://hex.pm/docs/workload-identity).
+
+Set up the publisher once in the `cachix/secretspec` repository and on Hex:
+
+1. In GitHub Actions environments, set `hex` to **Selected branches and tags**
+   and add a `v*` tag rule.
+2. As a package owner, open the [Hex package](https://hex.pm/packages/secretspec)
+   and go to **Settings → Workload identities**. Add this identity and confirm
+   it with two-factor authentication.
+
+   | Field | Value |
+   | --- | --- |
+   | Repository owner | `cachix` |
+   | Repositories | `secretspec` |
+   | Workflow | `elixir-publish.yml` |
+   | Environment | `hex` |
+
+When staged publishing is enabled, approve the staged release in the Hex
+dashboard. Verify the package and docs are public before announcing the
+release. Rerunning the publish job uploads any missing docs and skips a version
+whose package and docs are already public.
 
 ### Hackage — token set, done
 

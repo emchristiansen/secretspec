@@ -53,6 +53,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Ordinary PRs exercise the same tests and portability checks with a faster
+  # dev build. Pre-release, tag, and manual runs still build release addons.
+  SECRETSPEC_NODE_PROFILE: ${{ github.event_name == 'pull_request' && !inputs.pre_release && 'debug' || 'release' }}
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   addon:
     name: ${{ matrix.target }}
@@ -95,7 +102,7 @@ jobs:
 
       - name: Install Rust (pinned by rust-toolchain.toml)
         run: rustup toolchain install
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
       - name: Install napi CLI
@@ -104,9 +111,7 @@ jobs:
 
       - name: Build the addon and run the SDK tests
         shell: bash
-        run: |
-          bash secretspec-node/scripts/build-addon.sh
-          ( cd secretspec-node && node --test )
+        run: bash secretspec-node/scripts/build-and-test.sh
 
       - name: Verify addon portability (glibc <= 2.28, no libdbus)
         if: matrix.container
@@ -117,7 +122,7 @@ jobs:
         shell: bash
         run: cp secretspec-node/secretspec.node "secretspec-node/secretspec.${{ matrix.platform }}.node"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node-addon-${{ matrix.target }}
           path: secretspec-node/secretspec.${{ matrix.platform }}.node
@@ -168,6 +173,9 @@ jobs:
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/workspace" \
             --workdir /workspace \
+            --env SECRETSPEC_NODE_PROFILE \
+            --env CARGO_PROFILE_DEV_DEBUG \
+            --env CARGO_INCREMENTAL \
             --env CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=gcc \
             --env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=gcc \
             "${{ matrix.image }}" \
@@ -179,8 +187,7 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               rustup toolchain install
               ( cd secretspec-node && npm ci )
-              bash secretspec-node/scripts/build-addon.sh
-              ( cd secretspec-node && node --test )
+              bash secretspec-node/scripts/build-and-test.sh
             '
 
       - name: Verify addon portability (musl libc, no libdbus)
@@ -202,7 +209,7 @@ jobs:
         shell: bash
         run: cp secretspec-node/secretspec.node "secretspec-node/secretspec.${{ matrix.target }}.node"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node-addon-${{ matrix.target }}
           path: secretspec-node/secretspec.${{ matrix.target }}.node
@@ -222,7 +229,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Sync SDK package versions
         run: bash scripts/sync-sdk-versions.sh
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -238,7 +245,7 @@ jobs:
         run: node_modules/.bin/napi create-npm-dirs
         working-directory: secretspec-node
       - name: Download platform addons
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: node-addon-*
           path: artifacts

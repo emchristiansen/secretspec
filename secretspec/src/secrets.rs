@@ -9,11 +9,12 @@ use crate::config::{
 };
 use crate::error::{Result, SecretSpecError};
 use crate::plan::{PlannedSecret, ResolutionPlan, ResolvedCache, Route};
+use crate::prompt::CheckedPrompt;
 use crate::provider::{
     Address, OwnedAddress, ProducedValuePersistence, Provider as ProviderTrait,
     ProviderCredentials, ProviderValue, same_storage_container,
 };
-use crate::report::{ResolutionReport, ResolutionStatus, SecretResolution};
+use crate::report::{Derivation, ResolutionReport, ResolutionStatus, SecretResolution};
 use crate::resolve::{
     NamedResolution, RESOLVE_SCHEMA_VERSION, ResolveResponse, ResolvedSecret, ResolvedSource,
 };
@@ -24,7 +25,8 @@ use colored::Colorize;
 use data_encoding::{
     BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, Encoding, HEXLOWER, HEXLOWER_PERMISSIVE,
 };
-use secrecy::ExposeSecret;
+use secrecy::zeroize::Zeroizing;
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 #[cfg(unix)]
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 #[cfg(unix)]
@@ -47,6 +49,7 @@ struct ChildSignalForwarder {
     signals: Option<Signals>,
     handle: SignalHandle,
     thread: Option<JoinHandle<()>>,
+    poll_signals: bool,
 }
 
 #[cfg(unix)]
@@ -54,12 +57,38 @@ impl ChildSignalForwarder {
     /// Install handlers before spawning the child so a signal cannot slip
     /// through while SecretSpec is becoming the child's supervisor.
     fn prepare() -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        // Some sandboxes permit socketpair/read/write but deny send/recv,
+        // which Signal Hook uses for wake-ups. Its pending signal flags still
+        // work there, so fall back to bounded polling rather than blocking on
+        // a wake-up that can never arrive (including during shutdown).
+        let (reader, writer) = UnixStream::pair()?;
+        let mut byte = 0u8;
+        // SAFETY: both descriptors are live sockets and the one-byte buffers
+        // remain valid for these nonblocking calls.
+        let wakeup_available = unsafe {
+            libc::send(
+                writer.as_raw_fd(),
+                b"X".as_ptr().cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            ) == 1
+                && libc::recv(
+                    reader.as_raw_fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_DONTWAIT,
+                ) == 1
+        };
         let signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
         let handle = signals.handle();
         Ok(Self {
             signals: Some(signals),
             handle,
             thread: None,
+            poll_signals: !wakeup_available,
         })
     }
 
@@ -68,13 +97,26 @@ impl ChildSignalForwarder {
             .signals
             .take()
             .expect("signal forwarder can only be started once");
+        let poll_signals = self.poll_signals;
         self.thread = Some(std::thread::spawn(move || {
-            for signal in signals.forever() {
+            let forward = |signal| {
                 // `kill` is async-signal-safe, and this call runs on an ordinary
                 // thread rather than inside the installed signal handler. The
                 // child may already have exited, in which case ESRCH is benign.
                 unsafe {
                     libc::kill(child_pid as libc::pid_t, signal);
+                }
+            };
+            if poll_signals {
+                while !signals.is_closed() {
+                    for signal in signals.pending() {
+                        forward(signal);
+                    }
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+            } else {
+                for signal in signals.forever() {
+                    forward(signal);
                 }
             }
         }));
@@ -86,6 +128,7 @@ impl Drop for ChildSignalForwarder {
     fn drop(&mut self) {
         self.handle.close();
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -175,9 +218,9 @@ fn resolved_source(entry: &SecretResolution) -> ResolvedSource {
 /// Stands in for a secret's name in diagnostics when the active scope hides it.
 ///
 /// Every accessed-but-not-visible secret is by construction a dependency of a
-/// visible composed secret, so this describes what it is without disclosing
+/// visible derived secret, so this describes what it is without disclosing
 /// which secret it is.
-pub(crate) const HIDDEN_SECRET_LABEL: &str = "a hidden composition input";
+pub(crate) const HIDDEN_SECRET_LABEL: &str = "a hidden derived-secret input";
 
 /// Emits a warning when a provider in a fallback chain fails so the user
 /// can see why a particular link was skipped, without aborting the chain.
@@ -1356,8 +1399,11 @@ fn warn_primary_provider_failure(display_uri: Option<&str>, err: &SecretSpecErro
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Materialize {
     /// Full pass: mint-and-store a missing generatable secret and write each
-    /// `as_path` secret to a temp file. Backs `validate()`/`resolve()`/`check`.
+    /// `as_path` secret to the selected file storage. Backs `validate()`/`resolve()`/`check`.
     Values,
+    /// A byte-returning read that cannot materialize files, generate secrets
+    /// or mutate caches. Only the requested name and its dependencies are planned.
+    ReadOnlyInline,
     /// Full pass for `run`: the same materialization as `Values`, plus secure
     /// controlling-terminal input for declarations with `prompt = true`.
     Run,
@@ -1373,6 +1419,10 @@ enum Materialize {
 impl Materialize {
     fn values(self) -> bool {
         self != Self::None
+    }
+
+    fn refreshes_cache(self) -> bool {
+        matches!(self, Self::Values | Self::Run)
     }
 
     fn prompts(self) -> bool {
@@ -1397,7 +1447,8 @@ struct ResolutionExecution<'secrets, 'plan, 'filter, 'addresses> {
     missing_required: Vec<String>,
     missing_optional: Vec<String>,
     with_defaults: Vec<(String, String)>,
-    temp_files: Vec<tempfile::NamedTempFile>,
+    temp_files: Vec<crate::file_lease::SecretFile>,
+    file_storage: Arc<crate::file_lease::FileStorage>,
     resolution: Vec<SecretResolution>,
     group_uris: HashMap<Option<&'plan str>, String>,
     fetched_values: HashMap<String, ProviderValue>,
@@ -1407,6 +1458,13 @@ struct ResolutionExecution<'secrets, 'plan, 'filter, 'addresses> {
     failed_primary_uris: HashMap<Option<&'plan str>, SecretSpecError>,
     cached_uris: HashMap<String, String>,
     fallback_results: HashMap<String, FallbackReadResult>,
+    /// Registry-typed provider values parked by the provider pass until the
+    /// derived pass, where their credentials have resolved and the type
+    /// contract decodes them exactly once.
+    pending_typed: HashMap<String, PendingTyped>,
+    /// Decoded identities, keyed by secret name, for the projections that
+    /// derive from them in the same pass.
+    identities: HashMap<String, crate::x509_identity::Identity>,
 }
 
 impl<'secrets, 'plan, 'filter, 'addresses>
@@ -1430,6 +1488,13 @@ impl<'secrets, 'plan, 'filter, 'addresses>
             missing_optional: Vec::new(),
             with_defaults: Vec::new(),
             temp_files: Vec::new(),
+            // A command can transfer its owner PID without changing the lifetime
+            // of results from earlier or concurrent SDK resolutions.
+            file_storage: if materialize.prompts() {
+                Arc::new(manager.file_storage.fresh())
+            } else {
+                manager.file_storage.clone()
+            },
             resolution: Vec::new(),
             group_uris: HashMap::new(),
             fetched_values: HashMap::new(),
@@ -1439,6 +1504,60 @@ impl<'secrets, 'plan, 'filter, 'addresses>
             failed_primary_uris: HashMap::new(),
             cached_uris: HashMap::new(),
             fallback_results: HashMap::new(),
+            pending_typed: HashMap::new(),
+            identities: HashMap::new(),
+        }
+    }
+
+    /// Insert a value that crossed a storage boundary. A registry-typed stored
+    /// value is parked instead: its contract decodes it in the derived pass,
+    /// once the credentials it may need have resolved.
+    fn insert_stored(
+        &mut self,
+        planned: &PlannedSecret,
+        diagnostic_name: &str,
+        value: SecretBytes,
+    ) -> Result<()> {
+        if planned.is_typed_stored() {
+            self.pending_typed
+                .insert(planned.name.clone(), PendingTyped::Stored(value));
+            return Ok(());
+        }
+        self.manager.insert_resolved(
+            &mut self.values,
+            &mut self.temp_files,
+            &self.file_storage,
+            planned,
+            diagnostic_name,
+            value,
+            ResolvedRepresentation::Stored,
+        )
+    }
+
+    /// Insert a freshly generated value. Text is already logical; generated
+    /// binary identities are parked like stored ones so one code path decodes,
+    /// validates, and delivers every typed value.
+    fn insert_generated(
+        &mut self,
+        planned: &PlannedSecret,
+        diagnostic_name: &str,
+        value: GeneratedValue,
+    ) -> Result<()> {
+        match value {
+            GeneratedValue::Text(value) => self.manager.insert_resolved(
+                &mut self.values,
+                &mut self.temp_files,
+                &self.file_storage,
+                planned,
+                diagnostic_name,
+                value,
+                ResolvedRepresentation::Logical,
+            ),
+            GeneratedValue::Binary(bytes) => {
+                self.pending_typed
+                    .insert(planned.name.clone(), PendingTyped::Logical(bytes));
+                Ok(())
+            }
         }
     }
 
@@ -1456,19 +1575,27 @@ impl<'secrets, 'plan, 'filter, 'addresses>
             }));
         }
 
+        if self.materialize == Materialize::ReadOnlyInline
+            && self.plan.secrets.iter().any(PlannedSecret::as_path)
+        {
+            return Err(SecretSpecError::ProviderOperationFailed(
+                "cannot return a file-backed secret from an inline read".into(),
+            ));
+        }
         self.read_cached_values();
         self.fetch_primary_values()?;
         self.fetch_fallback_values();
         self.resolve_provider_backed_values()?;
-        self.resolve_composed_values()?;
+        self.resolve_derived_values()?;
         self.finish()
     }
 
     fn read_cached_values(&mut self) {
-        for (name, (value, uri, refresh)) in self
-            .manager
-            .read_cached_group(self.plan, &self.plan.profile)
-        {
+        for (name, (value, uri, refresh)) in self.manager.read_cached_group(
+            self.plan,
+            &self.plan.profile,
+            self.materialize != Materialize::ReadOnlyInline,
+        ) {
             if let Some(refresh) = refresh {
                 self.refreshes.insert(name.clone(), refresh);
             }
@@ -1654,18 +1781,11 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                     {
                         addresses.insert(name.clone(), native.clone());
                     }
-                    if !was_cached && materialize.values() {
+                    if !was_cached && materialize.refreshes_cache() {
                         manager.write_cached_secret(planned, route, profile, &value);
                     }
                     if materialize.values() {
-                        manager.insert_resolved(
-                            &mut self.values,
-                            &mut self.temp_files,
-                            planned,
-                            diagnostic_name,
-                            value.value,
-                            ResolvedRepresentation::Stored,
-                        )?;
+                        self.insert_stored(planned, diagnostic_name, value.value)?;
                     }
                     status = ResolutionStatus::Resolved;
                 }
@@ -1725,16 +1845,11 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                             self.revisions.insert(name.clone(), revision);
                         }
                         source_provider = fallback_uri;
-                        if materialize.values() {
+                        if materialize.refreshes_cache() {
                             manager.write_cached_secret(planned, route, profile, &value);
-                            manager.insert_resolved(
-                                &mut self.values,
-                                &mut self.temp_files,
-                                planned,
-                                diagnostic_name,
-                                value.value,
-                                ResolvedRepresentation::Stored,
-                            )?;
+                        }
+                        if materialize.values() {
+                            self.insert_stored(planned, diagnostic_name, value.value)?;
                         }
                         status = ResolutionStatus::Resolved;
                     } else {
@@ -1747,6 +1862,7 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                                     manager.insert_resolved(
                                         &mut self.values,
                                         &mut self.temp_files,
+                                        &self.file_storage,
                                         planned,
                                         diagnostic_name,
                                         prompted,
@@ -1762,18 +1878,20 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                                 }
                             }
                             MissingPolicy::Generate => {
+                                if materialize == Materialize::ReadOnlyInline {
+                                    return Err(SecretSpecError::ProducedValueWriteRefused(
+                                        name.clone(),
+                                    ));
+                                }
                                 if materialize.values() {
                                     generated = true;
                                     let generated_value = manager
                                         .try_generate_secret(planned, profile)?
                                         .expect("compiled Generate policy has a generator");
-                                    manager.insert_resolved(
-                                        &mut self.values,
-                                        &mut self.temp_files,
+                                    self.insert_generated(
                                         planned,
                                         diagnostic_name,
                                         generated_value,
-                                        ResolvedRepresentation::Logical,
                                     )?;
                                     status = ResolutionStatus::Resolved;
                                 } else if required
@@ -1797,6 +1915,7 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                                     manager.insert_resolved(
                                         &mut self.values,
                                         &mut self.temp_files,
+                                        &self.file_storage,
                                         planned,
                                         diagnostic_name,
                                         SecretBytes::from_utf8(default_value),
@@ -1828,49 +1947,48 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                 default_applied,
                 generated,
                 composed: false,
+                derivation: None,
                 as_path: planned.as_path(),
             });
         }
         Ok(())
     }
 
-    fn resolve_composed_values(&mut self) -> Result<()> {
-        fn composition_order<'a>(
+    /// Resolve every value the executor produces itself, in one topological
+    /// pass: composed templates, `from` conversions and selections, and the
+    /// typed decoding of provider-backed registry values whose credentials had
+    /// to resolve first. A node runs after its dependencies, so declaration
+    /// order never matters and a typed value is decoded exactly once.
+    fn resolve_derived_values(&mut self) -> Result<()> {
+        fn order<'a>(
             planned: &'a PlannedSecret,
-            composed: &HashMap<&str, &'a PlannedSecret>,
+            nodes: &HashMap<&str, &'a PlannedSecret>,
             visited: &mut HashSet<&'a str>,
             ordered: &mut Vec<&'a PlannedSecret>,
         ) {
             if !visited.insert(planned.name.as_str()) {
                 return;
             }
-            let template = planned
-                .composition()
-                .expect("only composed nodes are ordered");
-            for dependency in template.dependencies() {
-                if let Some(dependency) = composed.get(dependency.as_str()) {
-                    composition_order(dependency, composed, visited, ordered);
+            for dependency in planned.dependencies() {
+                if let Some(dependency) = nodes.get(dependency) {
+                    order(dependency, nodes, visited, ordered);
                 }
             }
             ordered.push(planned);
         }
 
-        let composed: HashMap<&str, &PlannedSecret> = self
+        let is_node = |secret: &PlannedSecret| secret.is_derived() || secret.is_typed_stored();
+        let nodes: HashMap<&str, &PlannedSecret> = self
             .plan
             .secrets
             .iter()
-            .filter(|secret| secret.is_composed())
+            .filter(|secret| is_node(secret))
             .map(|secret| (secret.name.as_str(), secret))
             .collect();
-        let mut ordered = Vec::with_capacity(composed.len());
+        let mut ordered = Vec::with_capacity(nodes.len());
         let mut visited = HashSet::new();
-        for planned in self
-            .plan
-            .secrets
-            .iter()
-            .filter(|secret| secret.is_composed())
-        {
-            composition_order(planned, &composed, &mut visited, &mut ordered);
+        for planned in self.plan.secrets.iter().filter(|secret| is_node(secret)) {
+            order(planned, &nodes, &mut visited, &mut ordered);
         }
 
         if ordered.is_empty() {
@@ -1883,55 +2001,95 @@ impl<'secrets, 'plan, 'filter, 'addresses>
             .map(|entry| (entry.name.clone(), entry.status.clone()))
             .collect();
         for planned in ordered {
-            let template = planned
-                .composition()
-                .expect("only composed nodes are ordered");
-            let dependencies_resolved = template
+            let dependencies_resolved = planned
                 .dependencies()
                 .iter()
-                .all(|dependency| statuses.get(dependency) == Some(&ResolutionStatus::Resolved));
-            let status = if dependencies_resolved {
-                if let Some(expiry) = template
-                    .dependencies()
-                    .iter()
-                    .filter_map(|name| self.secret_expiries.get(name))
-                    .copied()
-                    .min()
-                {
-                    self.secret_expiries.insert(planned.name.clone(), expiry);
-                }
-                if let Some(refresh) = template
-                    .dependencies()
-                    .iter()
-                    .filter_map(|name| self.refreshes.get(name))
-                    .copied()
-                    .min()
-                {
-                    self.refreshes.insert(planned.name.clone(), refresh);
-                }
-                if self.materialize.values() {
-                    let inputs = template
+                .all(|dependency| statuses.get(*dependency) == Some(&ResolutionStatus::Resolved));
+
+            if dependencies_resolved {
+                // Stored typed values depend on credentials just as derived
+                // values depend on their inputs. Preserve the earlier of the
+                // value's own deadline and every dependency's deadline.
+                for deadlines in [&mut self.secret_expiries, &mut self.refreshes] {
+                    if let Some(deadline) = planned
                         .dependencies()
                         .iter()
-                        .filter_map(|name| self.values.get(name).map(|value| (name, value)))
-                        .map(|(name, value)| {
-                            let diagnostic_name =
-                                Secrets::diagnostic_secret_name(name, self.output_filter);
-                            Self::text_input(diagnostic_name, value)
-                                .map(|text| (name.as_str(), text))
-                        })
-                        .collect::<Result<HashMap<_, _>>>()?;
-                    let rendered = template
-                        .render(|dependency| inputs.get(dependency).copied())
-                        .map_err(SecretSpecError::CompositionFailed)?;
-                    self.manager.insert_resolved(
-                        &mut self.values,
-                        &mut self.temp_files,
-                        planned,
-                        Secrets::diagnostic_secret_name(&planned.name, self.output_filter),
-                        SecretBytes::from_utf8(rendered),
-                        ResolvedRepresentation::Logical,
-                    )?;
+                        .filter_map(|name| deadlines.get(*name))
+                        .copied()
+                        .min()
+                    {
+                        deadlines
+                            .entry(planned.name.clone())
+                            .and_modify(|existing| *existing = (*existing).min(deadline))
+                            .or_insert(deadline);
+                    }
+                }
+            }
+
+            if planned.is_typed_stored() {
+                // The provider pass already recorded this secret. It stays
+                // resolved only while its credentials did: an archive whose
+                // password is missing cannot be opened, so the secret is
+                // missing under its own policy rather than exposed unusable.
+                let fetched =
+                    statuses.get(planned.name.as_str()) == Some(&ResolutionStatus::Resolved);
+                if fetched && dependencies_resolved {
+                    if self.materialize.values() {
+                        self.finalize_typed_stored(planned)?;
+                    }
+                } else if fetched {
+                    self.pending_typed.remove(planned.name.as_str());
+                    let status = match planned.secret.missing {
+                        MissingPolicy::Omit => {
+                            self.missing_optional.push(planned.name.clone());
+                            ResolutionStatus::MissingOptional
+                        }
+                        _ => {
+                            self.missing_required.push(planned.name.clone());
+                            ResolutionStatus::MissingRequired
+                        }
+                    };
+                    if let Some(entry) = self
+                        .resolution
+                        .iter_mut()
+                        .find(|entry| entry.name == planned.name)
+                    {
+                        entry.status = status.clone();
+                    }
+                    statuses.insert(planned.name.clone(), status);
+                }
+                continue;
+            }
+
+            let status = if dependencies_resolved {
+                if self.materialize.values() {
+                    if let Some(template) = planned.composition() {
+                        let inputs = template
+                            .dependencies()
+                            .iter()
+                            .filter_map(|name| self.values.get(name).map(|value| (name, value)))
+                            .map(|(name, value)| {
+                                let diagnostic_name =
+                                    Secrets::diagnostic_secret_name(name, self.output_filter);
+                                Self::text_input(diagnostic_name, value)
+                                    .map(|text| (name.as_str(), text))
+                            })
+                            .collect::<Result<HashMap<_, _>>>()?;
+                        let rendered = template
+                            .render(|dependency| inputs.get(dependency).copied())
+                            .map_err(SecretSpecError::CompositionFailed)?;
+                        self.manager.insert_resolved(
+                            &mut self.values,
+                            &mut self.temp_files,
+                            &self.file_storage,
+                            planned,
+                            Secrets::diagnostic_secret_name(&planned.name, self.output_filter),
+                            SecretBytes::from_utf8(rendered),
+                            ResolvedRepresentation::Logical,
+                        )?;
+                    } else {
+                        self.resolve_from(planned)?;
+                    }
                 }
                 ResolutionStatus::Resolved
             } else {
@@ -1945,11 +2103,23 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                         ResolutionStatus::MissingOptional
                     }
                     MissingPolicy::Generate | MissingPolicy::UseDefault | MissingPolicy::Prompt => {
-                        unreachable!("composed source conflicts are rejected at load time")
+                        unreachable!("derived source conflicts are rejected at load time")
                     }
                 }
             };
 
+            let derivation = if planned.is_composed() {
+                Derivation::Composed
+            } else if let Some(source) = planned.from() {
+                let source = Secrets::diagnostic_secret_name(source, self.output_filter);
+                if planned.extract().is_some() {
+                    Derivation::SelectedFrom(source.to_string())
+                } else {
+                    Derivation::ConvertedFrom(source.to_string())
+                }
+            } else {
+                unreachable!("derived nodes are composed or converted")
+            };
             statuses.insert(planned.name.clone(), status.clone());
             self.resolution.push(SecretResolution {
                 name: planned.name.clone(),
@@ -1959,6 +2129,7 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                 default_applied: false,
                 generated: false,
                 composed: true,
+                derivation: Some(derivation),
                 as_path: planned.as_path(),
             });
         }
@@ -1971,6 +2142,190 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                 "dependency '{name}' is not valid UTF-8; declare `as_path = true` to compose its file path"
             ))
         })
+    }
+
+    /// The value bound to one credential role of a typed secret, validated
+    /// against the bounds every credential shares. `None` when the role is
+    /// unbound, which the type contract treats as an empty credential.
+    fn credential_value(
+        &self,
+        planned: &PlannedSecret,
+        role: &str,
+    ) -> Result<Option<SecretString>> {
+        let Some(credential) = planned.credential(role) else {
+            return Ok(None);
+        };
+        let diagnostic_name = Secrets::diagnostic_secret_name(&planned.name, self.output_filter);
+        let value =
+            self.values
+                .get(credential)
+                .ok_or_else(|| SecretSpecError::CredentialInvalid {
+                    name: diagnostic_name.to_string(),
+                    role: role.to_string(),
+                    reason: format!(
+                        "depends on '{}', which did not resolve",
+                        Secrets::diagnostic_secret_name(credential, self.output_filter)
+                    ),
+                })?;
+        crate::typed::validate_credential_value(
+            role,
+            value
+                .try_as_utf8()
+                .map_err(|_| SecretSpecError::CredentialInvalid {
+                    name: diagnostic_name.to_string(),
+                    role: role.to_string(),
+                    reason: "credential is not valid UTF-8".to_string(),
+                })?,
+        )
+        .map_err(|reason| SecretSpecError::CredentialInvalid {
+            name: diagnostic_name.to_string(),
+            role: role.to_string(),
+            reason,
+        })?;
+        Ok(Some(SecretString::new(
+            value.try_as_utf8().expect("validated credential").into(),
+        )))
+    }
+
+    /// Deliver a binary logical value: a file holding the raw bytes with the
+    /// type's suffix when `as_path`, otherwise inline text in the value's
+    /// encoding. This is the delivery contract for registry-typed binary
+    /// values, stored or derived.
+    fn deliver_bytes(&mut self, planned: &PlannedSecret, bytes: &[u8]) -> Result<()> {
+        if planned.as_path() {
+            let (owner, path) = self.manager.materialize_secret_file(
+                bytes,
+                planned.config().file_suffix(),
+                &self.file_storage,
+            )?;
+            if let Some(owner) = owner {
+                self.temp_files.push(owner);
+            }
+            self.values
+                .insert(planned.name.clone(), SecretBytes::from_utf8(path));
+        } else {
+            let encoding = planned
+                .encoding()
+                .expect("binary values always carry an encoding");
+            self.values.insert(
+                planned.name.clone(),
+                Secrets::encode_logical_bytes(encoding, bytes),
+            );
+        }
+        Ok(())
+    }
+
+    /// Decode and validate a parked registry-typed value with the credentials
+    /// bound to it, deliver its canonical bytes, and keep the decoded identity
+    /// for the projections that derive from it.
+    fn finalize_typed_stored(&mut self, planned: &PlannedSecret) -> Result<()> {
+        let diagnostic_name = Secrets::diagnostic_secret_name(&planned.name, self.output_filter);
+        let pending = self
+            .pending_typed
+            .remove(planned.name.as_str())
+            .expect("a resolved typed stored secret parked its value");
+        let bytes: SecretSlice<u8> = match pending {
+            PendingTyped::Stored(value) => {
+                let encoding = planned
+                    .encoding()
+                    .expect("binary stored types always carry an encoding");
+                SecretSlice::from(
+                    Secrets::decode_stored_value(encoding, diagnostic_name, &value)?.to_vec(),
+                )
+            }
+            PendingTyped::Logical(bytes) => bytes,
+        };
+        let password = self.credential_value(planned, "password")?;
+        let identity = crate::x509_identity::Identity::decode(
+            bytes.expose_secret(),
+            password.as_ref().map(|password| password.expose_secret()),
+            diagnostic_name,
+        )?;
+        self.deliver_bytes(planned, bytes.expose_secret())?;
+        self.identities.insert(planned.name.clone(), identity);
+        Ok(())
+    }
+
+    /// Produce a `from` secret: select a field from the source's text with
+    /// `extract`, or convert the source identity into the target type.
+    fn resolve_from(&mut self, planned: &PlannedSecret) -> Result<()> {
+        let source_name = planned.from().expect("a `from` secret names its source");
+        let diagnostic_name = Secrets::diagnostic_secret_name(&planned.name, self.output_filter);
+
+        if let Some(extract) = planned.extract() {
+            let source_planned = self
+                .plan
+                .secrets
+                .iter()
+                .find(|candidate| candidate.name == source_name)
+                .expect("validated `from` source is in the resolution plan");
+            let source = self
+                .values
+                .get(source_name)
+                .expect("a resolved `from` source has a value");
+            let not_utf8 = |error: std::str::Utf8Error| SecretSpecError::DecodeFailed {
+                name: diagnostic_name.to_string(),
+                encoding: extract.format.as_str(),
+                reason: format!("source value is not valid UTF-8: {error}"),
+            };
+            let text = if source_planned.as_path() {
+                let bytes = Zeroizing::new(std::fs::read(
+                    source.try_as_utf8().expect("materialized path is UTF-8"),
+                )?);
+                SecretBytes::from_utf8(std::str::from_utf8(&bytes).map_err(not_utf8)?)
+            } else {
+                source.clone()
+            };
+            let value = Secrets::extract_stored_value(
+                extract,
+                diagnostic_name,
+                std::str::from_utf8(text.expose_secret()).map_err(not_utf8)?,
+            )?;
+            return self.manager.insert_resolved(
+                &mut self.values,
+                &mut self.temp_files,
+                &self.file_storage,
+                planned,
+                diagnostic_name,
+                value,
+                ResolvedRepresentation::Logical,
+            );
+        }
+
+        let contract = planned
+            .config()
+            .typed_contract()
+            .expect("a converting `from` secret has a registry type");
+        let projection = contract
+            .projection
+            .expect("derivable registry types define a projection");
+        let password = self.credential_value(planned, "password")?;
+        let projected = {
+            let identity = self
+                .identities
+                .get(source_name)
+                .expect("an x509_identity source is decoded before its projections");
+            identity.project(
+                projection,
+                planned.config().typed_format(),
+                password.as_ref().map(|password| password.expose_secret()),
+                diagnostic_name,
+            )?
+        };
+        match projected {
+            crate::x509_identity::ProjectedValue::Text(value) => self.manager.insert_resolved(
+                &mut self.values,
+                &mut self.temp_files,
+                &self.file_storage,
+                planned,
+                diagnostic_name,
+                SecretBytes::from_utf8(value.expose_secret()),
+                ResolvedRepresentation::Logical,
+            ),
+            crate::x509_identity::ProjectedValue::Binary(bytes) => {
+                self.deliver_bytes(planned, bytes.expose_secret())
+            }
+        }
     }
 
     fn apply_output_filter(&mut self) {
@@ -2087,7 +2442,9 @@ impl<'secrets, 'plan, 'filter, 'addresses>
                     self.values,
                     report_provider_uri,
                     self.plan.profile.clone(),
-                ),
+                )
+                .with_as_path_materializer(self.manager.as_path_materializer.clone())
+                .with_temp_files(self.temp_files.clone()),
                 missing_optional: self.missing_optional,
                 with_defaults: self.with_defaults,
                 resolution: self.resolution,
@@ -2106,14 +2463,14 @@ impl<'secrets, 'plan, 'filter, 'addresses>
 enum PreparedSecret {
     Inline(SecretBytes),
     File {
-        owner: tempfile::NamedTempFile,
+        owner: Option<crate::file_lease::SecretFile>,
         path: String,
     },
 }
 
-/// Named resolution with temporary-file ownership retained by the caller.
-/// The resolver converts these owners into session leases; the embedded API
-/// persists them to preserve its existing one-shot path behavior.
+/// Named resolution with file ownership retained by the caller.
+/// Resolver sessions retain these owners; one-shot APIs hand files to the
+/// embedding process or the CLI's invoking process.
 pub(crate) enum OwnedNamedResolution<T = String> {
     Undeclared,
     Missing {
@@ -2129,10 +2486,10 @@ pub(crate) enum OwnedNamedResolution<T = String> {
         refresh_at_unix_ms: Option<u64>,
         #[cfg_attr(not(feature = "cli"), allow(dead_code))]
         revision: Option<secretspec_ipc::Revision>,
-        supporting_files: Vec<tempfile::NamedTempFile>,
+        supporting_files: Vec<crate::file_lease::SecretFile>,
     },
     File {
-        file: tempfile::NamedTempFile,
+        file: crate::file_lease::SecretFile,
         source: ResolvedSource,
         source_provider: Option<String>,
         #[cfg_attr(not(feature = "cli"), allow(dead_code))]
@@ -2141,12 +2498,12 @@ pub(crate) enum OwnedNamedResolution<T = String> {
         refresh_at_unix_ms: Option<u64>,
         #[cfg_attr(not(feature = "cli"), allow(dead_code))]
         revision: Option<secretspec_ipc::Revision>,
-        supporting_files: Vec<tempfile::NamedTempFile>,
+        supporting_files: Vec<crate::file_lease::SecretFile>,
     },
 }
 
 impl<T> OwnedNamedResolution<T> {
-    fn into_embedded(self) -> Result<NamedResolution<T>> {
+    fn into_embedded(self, owner: crate::file_lease::DetachedOwner) -> Result<NamedResolution<T>> {
         match self {
             Self::Undeclared => Ok(NamedResolution::Undeclared),
             Self::Missing { required } => Ok(NamedResolution::Missing { required }),
@@ -2157,7 +2514,7 @@ impl<T> OwnedNamedResolution<T> {
                 supporting_files,
                 ..
             } => {
-                keep_owned_files(supporting_files)?;
+                keep_owned_files(supporting_files, owner)?;
                 Ok(NamedResolution::Resolved(ResolvedSecret {
                     value: Some(value),
                     path: None,
@@ -2173,11 +2530,8 @@ impl<T> OwnedNamedResolution<T> {
                 supporting_files,
                 ..
             } => {
-                keep_owned_files(supporting_files)?;
-                let path = file
-                    .into_temp_path()
-                    .keep()
-                    .map_err(|error| SecretSpecError::Io(error.error))?;
+                keep_owned_files(supporting_files, owner)?;
+                let path = file.persist(owner)?;
                 Ok(NamedResolution::Resolved(ResolvedSecret {
                     value: None,
                     path: Some(path.to_string_lossy().into_owned()),
@@ -2210,13 +2564,28 @@ pub(crate) struct DeletedSecret {
     pub(crate) provider_uri: String,
 }
 
-fn keep_owned_files(files: Vec<tempfile::NamedTempFile>) -> Result<()> {
+fn keep_owned_files(
+    files: Vec<crate::file_lease::SecretFile>,
+    owner: crate::file_lease::DetachedOwner,
+) -> Result<()> {
     for file in files {
-        file.into_temp_path()
-            .keep()
-            .map_err(|error| SecretSpecError::Io(error.error))?;
+        file.persist(owner)?;
     }
     Ok(())
+}
+
+/// A freshly generated value before the provider's textual storage boundary.
+enum GeneratedValue {
+    Text(SecretBytes),
+    Binary(SecretSlice<u8>),
+}
+
+/// A registry-typed value waiting for the derived pass to decode it: either
+/// the text read from a store, still in its storage encoding, or the logical
+/// bytes a generator just produced.
+enum PendingTyped {
+    Stored(SecretBytes),
+    Logical(SecretSlice<u8>),
 }
 
 /// Whether a resolved string came from a storage boundary and is eligible for
@@ -2249,6 +2618,9 @@ fn find_config_file_from(start: PathBuf) -> Result<PathBuf> {
     }
 }
 
+pub(crate) type AsPathMaterializer =
+    dyn Fn(&[u8], Option<&str>) -> io::Result<PathBuf> + Send + Sync;
+
 /// The main entry point for the secretspec library
 ///
 /// `Secrets` manages the loading, validation, and retrieval of secrets
@@ -2278,6 +2650,9 @@ pub struct Secrets {
     /// Optional global user configuration
     global_config: Option<GlobalConfig>,
     retry_policy: Option<crate::provider::RetryPolicy>,
+    as_path_materializer: Option<Arc<AsPathMaterializer>>,
+    file_storage: Arc<crate::file_lease::FileStorage>,
+    pub(crate) detached_file_owner: crate::file_lease::DetachedOwner,
     /// The provider to use (if set via builder)
     provider: Option<String>,
     /// Resolver sessions fix provider selection at initialization and must not
@@ -2420,6 +2795,34 @@ where
         vars.into_iter().collect();
     env.extend(secrets.into_iter().map(|(k, v)| (k.into(), v.into())));
     env
+}
+
+/// How `run` handles configuration overrides in its child's environment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub(crate) enum ConfigEnv {
+    /// Preserve ambient configuration overrides (the default).
+    #[default]
+    Inherit,
+    /// Remove configuration selection overrides.
+    #[cfg(feature = "cli")]
+    Clear,
+}
+
+impl ConfigEnv {
+    fn removed_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Inherit => &[],
+            #[cfg(feature = "cli")]
+            Self::Clear => &[
+                "SECRETSPEC_FILE",
+                "SECRETSPEC_PROFILE",
+                "SECRETSPEC_PROVIDER",
+                "SECRETSPEC_SCOPE",
+                "SECRETSPEC_REASON",
+            ],
+        }
+    }
 }
 
 /// The id of the detected coding agent (e.g. `"claude-code"`), or `None`.
@@ -2579,6 +2982,9 @@ impl Secrets {
             config_dir: PathBuf::from("."),
             global_config,
             retry_policy: None,
+            as_path_materializer: None,
+            file_storage: Arc::default(),
+            detached_file_owner: crate::file_lease::DetachedOwner::Process(std::process::id()),
             provider,
             ignore_ambient_provider: false,
             profile,
@@ -2715,6 +3121,9 @@ impl Secrets {
             config_dir,
             global_config,
             retry_policy: None,
+            as_path_materializer: None,
+            file_storage: Arc::default(),
+            detached_file_owner: crate::file_lease::DetachedOwner::Process(std::process::id()),
             provider: None,
             ignore_ambient_provider: !use_ambient_session,
             profile: None,
@@ -2816,6 +3225,42 @@ impl Secrets {
     #[cfg(feature = "cli")]
     pub(crate) fn silence_progress(&mut self) {
         self.progress = false;
+    }
+
+    /// Select temporary or memory-backed `as_path` storage (0.22+).
+    ///
+    /// Temporary files are the default. This affects future resolutions;
+    /// existing results retain their original storage.
+    /// An explicitly installed custom materializer takes precedence.
+    pub fn set_file_storage(&mut self, mode: crate::FileStorageMode) {
+        self.file_storage = Arc::new(crate::file_lease::FileStorage::new(mode));
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn set_file_storage_directory(
+        &mut self,
+        directory: tempfile::TempDir,
+    ) -> io::Result<()> {
+        self.file_storage = Arc::new(crate::file_lease::FileStorage::in_directory(directory)?);
+        Ok(())
+    }
+
+    /// Override `as_path` materialization (0.22+).
+    ///
+    /// The callback receives logical bytes after decoding and extraction, before
+    /// any temporary file is created. Its absolute UTF-8 path is also used when
+    /// composing dependent secrets. Captured owners remain alive with the
+    /// validation result and any typed or cloned [`crate::Resolved`] values.
+    ///
+    /// Use this with [`Self::validate`] or an owned command session. APIs that
+    /// detach paths from their owners, such as [`Self::resolve`] and
+    /// [`Self::export`], cannot persist custom resources and return an error.
+    /// A callback failure never falls back to writing a temporary file.
+    pub fn set_as_path_materializer<F>(&mut self, materializer: F)
+    where
+        F: Fn(&[u8], Option<&str>) -> io::Result<PathBuf> + Send + Sync + 'static,
+    {
+        self.as_path_materializer = Some(Arc::new(materializer));
     }
 
     /// Sets the provider to use for secret operations
@@ -3855,7 +4300,10 @@ impl Secrets {
 
     /// Encode logical bytes into the canonical stored representation.
     fn encode_logical_value(encoding: SecretEncoding, value: &SecretBytes) -> SecretBytes {
-        let bytes = value.expose_secret();
+        Self::encode_logical_bytes(encoding, value.expose_secret())
+    }
+
+    fn encode_logical_bytes(encoding: SecretEncoding, bytes: &[u8]) -> SecretBytes {
         let encoded = match encoding {
             SecretEncoding::Base64 => BASE64.encode(bytes),
             SecretEncoding::Base64Url => BASE64URL_NOPAD.encode(bytes),
@@ -3872,6 +4320,32 @@ impl Secrets {
             .map(|encoding| Self::encode_logical_value(encoding, value))
     }
 
+    /// Convert operator input into the provider representation. Binary typed
+    /// values are entered in their encoded form, so decode them before
+    /// validating and re-encoding canonically. Text values are logical input
+    /// and only need their configured storage encoding applied.
+    fn prompted_value_for_storage(
+        planned: &PlannedSecret,
+        diagnostic_name: &str,
+        value: &SecretBytes,
+    ) -> Result<Option<SecretBytes>> {
+        if !planned.is_typed_stored() {
+            return Ok(Self::encoded_for_storage(planned, value));
+        }
+
+        let encoding = planned
+            .encoding()
+            .expect("binary stored types always carry an encoding");
+        let bytes = Self::decode_stored_value(encoding, diagnostic_name, value)?;
+        if planned.credential("password").is_none() {
+            crate::x509_identity::validate(bytes.expose_secret(), diagnostic_name)?;
+        }
+        Ok(Some(Self::encode_logical_bytes(
+            encoding,
+            bytes.expose_secret(),
+        )))
+    }
+
     /// Validate a stored value before import copies it into another provider.
     /// Import moves the stored representation verbatim, so an invalid encoded
     /// source must fail before any target write (and especially before source
@@ -3882,9 +4356,20 @@ impl Secrets {
         diagnostic_name: &str,
         value: &SecretBytes,
     ) -> Result<()> {
-        if let Some(encoding) = planned.encoding() {
-            Self::decode_stored_value(encoding, diagnostic_name, value)?;
+        let Some(encoding) = planned.encoding() else {
+            return Ok(());
+        };
+        let decoded = Self::decode_stored_value(encoding, diagnostic_name, value)?;
+        if planned.is_typed_stored() {
+            // Import copies stored bytes without resolving the profile, so an
+            // archive that a bound credential unlocks can only be checked for
+            // its encoding here; an unprotected one is validated in full.
+            if planned.credential("password").is_none() {
+                crate::x509_identity::validate(decoded.expose_secret(), diagnostic_name)?;
+            }
+            return Ok(());
         }
+        {}
         Ok(())
     }
 
@@ -3939,6 +4424,7 @@ impl Secrets {
         diagnostic_name: &str,
         value: SecretBytes,
         representation: ResolvedRepresentation,
+        storage: &crate::file_lease::FileStorage,
     ) -> Result<PreparedSecret> {
         let decoded = match (representation, planned.encoding()) {
             (ResolvedRepresentation::Stored, Some(encoding)) => {
@@ -3985,7 +4471,8 @@ impl Secrets {
                 .map(|value| value.expose_secret())
                 .or_else(|| decoded.as_ref().map(|(_, decoded)| decoded.expose_secret()))
                 .unwrap_or_else(|| value.expose_secret());
-            let (owner, path) = self.write_secret_to_temp_file(bytes)?;
+            let (owner, path) =
+                self.materialize_secret_file(bytes, planned.config().file_suffix(), storage)?;
             Ok(PreparedSecret::File { owner, path })
         } else {
             Ok(PreparedSecret::Inline(
@@ -3998,24 +4485,27 @@ impl Secrets {
 
     /// Inserts a resolved secret into the working set, applying its optional
     /// storage decoding and extraction when the value crossed a storage
-    /// boundary, then transparently materializing an `as_path` value to an
-    /// owner-only temp file whose lifetime is tied to `temp_files`. Shared by
+    /// boundary, then transparently materializing an `as_path` value to a
+    /// file whose lifetime is tied to `temp_files`. Shared by
     /// every resolution branch so stored-value transforms cannot drift.
     fn insert_resolved(
         &self,
         secrets: &mut HashMap<String, SecretBytes>,
-        temp_files: &mut Vec<tempfile::NamedTempFile>,
+        temp_files: &mut Vec<crate::file_lease::SecretFile>,
+        storage: &crate::file_lease::FileStorage,
         planned: &PlannedSecret,
         diagnostic_name: &str,
         value: SecretBytes,
         representation: ResolvedRepresentation,
     ) -> Result<()> {
-        match self.prepare_resolved(planned, diagnostic_name, value, representation)? {
+        match self.prepare_resolved(planned, diagnostic_name, value, representation, storage)? {
             PreparedSecret::Inline(value) => {
                 secrets.insert(planned.name.clone(), value);
             }
             PreparedSecret::File { owner, path } => {
-                temp_files.push(owner);
+                if let Some(owner) = owner {
+                    temp_files.push(owner);
+                }
                 secrets.insert(planned.name.clone(), SecretBytes::from_utf8(path));
             }
         }
@@ -4248,6 +4738,17 @@ impl Secrets {
         }
     }
 
+    /// Suggestions for mutations and named cache clears use the full profile:
+    /// these operations have no scope, and an invalid ambient scope must not
+    /// mask an undeclared name or skip the caller's audit record.
+    fn secret_not_defined(&self, name: &str, profile: &str) -> Result<SecretSpecError> {
+        Ok(SecretSpecError::SecretNotDefined {
+            name: name.to_string(),
+            profile: profile.to_string(),
+            available: self.profile_secret_names_unscoped(Some(profile))?,
+        })
+    }
+
     /// Every secret name in `profile` (∪ `default`), sorted, with no scope
     /// filtering. `import` uses this directly so an ambient `SECRETSPEC_SCOPE`
     /// can't narrow a command that has no `--scope`.
@@ -4286,10 +4787,8 @@ impl Secrets {
             if !acc.insert(name.to_string()) {
                 return;
             }
-            if let Some(secret) = profile.secrets.get(name)
-                && let Some(template) = &secret.composition
-            {
-                for dependency in template.dependencies() {
+            if let Some(secret) = profile.secrets.get(name) {
+                for dependency in secret.dependencies() {
                     visit(dependency, profile, acc);
                 }
             }
@@ -4516,6 +5015,7 @@ impl Secrets {
         &self,
         plan: &ResolutionPlan,
         profile: &str,
+        evict_stale: bool,
     ) -> HashMap<String, (ProviderValue, String, Option<u64>)> {
         // Grouped by cache spec (not URI) so an alias's `credentials` stays
         // reachable at build time, and sorted so warnings come out in a stable
@@ -4573,10 +5073,10 @@ impl Secrets {
                             (value, uri.clone(), refresh_at_unix_ms),
                         );
                     }
-                    CachedEntry::Stale => {
+                    CachedEntry::Stale if evict_stale => {
                         self.evict_cache_entry(provider.as_ref(), &planned.name, profile)
                     }
-                    CachedEntry::Foreign => {}
+                    CachedEntry::Stale | CachedEntry::Foreign => {}
                 }
             }
         }
@@ -5209,15 +5709,13 @@ impl Secrets {
             let planned = match self.plan_declared_secret(&name, &profile)? {
                 Some(planned) => planned,
                 None => {
-                    return Err(SecretSpecError::SecretNotFound(format!(
-                        "Secret '{name}' is not defined in profile '{profile}'"
-                    )));
+                    return Err(self.secret_not_defined(&name, &profile)?);
                 }
             };
             let Some(route) = &planned.route else {
                 if named {
                     return Err(SecretSpecError::ProviderOperationFailed(format!(
-                        "secret '{name}' is composed and has no provider cache"
+                        "secret '{name}' is derived and has no provider cache"
                     )));
                 }
                 continue;
@@ -5284,7 +5782,7 @@ impl Secrets {
 
     /// Stores a UTF-8 secret value. Available starting with SecretSpec 0.21.
     pub fn set_text(&self, name: &str, value: &str) -> Result<()> {
-        self.set(name, SecretBytes::from_utf8(value))
+        self.set_with_input_format(name, |_| Ok(SecretBytes::from_utf8(value)), true)
     }
 
     /// Prompts for a textual secret value and stores it. Available starting
@@ -5295,30 +5793,35 @@ impl Secrets {
     /// stores `value`. Use [`Self::set`] or `secretspec set --from-file` to
     /// store exact bytes.
     pub fn prompt_and_set(&self, name: &str) -> Result<()> {
-        self.set_with_input(name, |profile_name| {
-            if io::stdin().is_terminal() {
-                let secret = inquire::Password::new(&format!(
-                    "Enter value for {name} (profile: {profile_name}):"
-                ))
-                .without_confirmation()
-                .prompt()?;
-                Ok(SecretBytes::from_utf8(secret))
-            } else {
-                // Read from stdin when input is piped
-                let mut buffer = Vec::new();
-                io::stdin().read_to_end(&mut buffer)?;
-                let text = SecretBytes::from_vec(buffer);
-                let text =
-                    text.try_as_utf8_for(name)
-                        .map_err(|_| SecretSpecError::SecretNotText {
-                            name: name.to_string(),
-                            reason: "piped input is not valid UTF-8; use `--from-file -` to store \
+        self.set_with_input_format(
+            name,
+            |profile_name| {
+                if io::stdin().is_terminal() {
+                    let secret = inquire::Password::new(&format!(
+                        "Enter value for {name} (profile: {profile_name}):"
+                    ))
+                    .without_confirmation()
+                    .prompt_checked()?;
+                    Ok(SecretBytes::from_utf8(secret))
+                } else {
+                    // Read from stdin when input is piped
+                    let mut buffer = Vec::new();
+                    io::stdin().read_to_end(&mut buffer)?;
+                    let text = SecretBytes::from_vec(buffer);
+                    let text =
+                        text.try_as_utf8_for(name)
+                            .map_err(|_| SecretSpecError::SecretNotText {
+                                name: name.to_string(),
+                                reason:
+                                    "piped input is not valid UTF-8; use `--from-file -` to store \
                                  exact bytes"
-                                .to_string(),
-                        })?;
-                Ok(SecretBytes::from_utf8(text.trim()))
-            }
-        })
+                                        .to_string(),
+                            })?;
+                    Ok(SecretBytes::from_utf8(text.trim()))
+                }
+            },
+            true,
+        )
     }
 
     /// Requests the value only after validating and reporting the write destination.
@@ -5327,7 +5830,16 @@ impl Secrets {
         name: &str,
         input: impl FnOnce(&str) -> Result<SecretBytes>,
     ) -> Result<()> {
-        let stored = self.store_secret_with_input(name, input)?;
+        self.set_with_input_format(name, input, false)
+    }
+
+    fn set_with_input_format(
+        &self,
+        name: &str,
+        input: impl FnOnce(&str) -> Result<SecretBytes>,
+        encoded_typed_input: bool,
+    ) -> Result<()> {
+        let stored = self.store_secret_with_input(name, input, encoded_typed_input)?;
         eprintln!(
             "{} Secret '{}' saved to {} (profile: {})",
             "✓".green(),
@@ -5342,6 +5854,7 @@ impl Secrets {
         &self,
         name: &str,
         input: impl FnOnce(&str) -> Result<SecretBytes>,
+        encoded_typed_input: bool,
     ) -> Result<StoredSecret> {
         self.ensure_reason_for(AuditAction::Set, Some(name))?;
         // Check if the secret exists in the spec
@@ -5361,44 +5874,36 @@ impl Secrets {
                 return Err(err);
             }
             Ok(None) => {
-                // Unscoped, like `import`: `set` has no `--scope`, so an ambient
-                // `SECRETSPEC_SCOPE` must not hide names from the listing (it
-                // does not restrict what `set` may write) nor turn an undefined
-                // scope into an early return that skips the audit record below.
-                let available_secrets = self.profile_secret_names_unscoped(Some(&profile_name))?;
-
-                let err = SecretSpecError::SecretNotFound(format!(
-                    "Secret '{}' is not defined in profile '{}'. Available secrets: {}",
-                    name,
-                    profile_name,
-                    available_secrets.join(", ")
-                ));
+                let err = self.secret_not_defined(name, &profile_name)?;
                 // Provider is unknown for an undefined secret, so attribute to None.
                 self.record_key_error(AuditAction::Set, &profile_name, name, None, None, &err);
                 return Err(err);
             }
         };
 
-        // A composed secret plans no route: its value is derived, so a write
-        // has nowhere to go.
-        let Some(route) = &planned.route else {
-            let err = SecretSpecError::ComposedSecretReadOnly(name.to_string());
-            self.record_key_error(AuditAction::Set, &profile_name, name, None, None, &err);
-            return Err(err);
-        };
-
-        if planned.extract().is_some() {
+        if planned.extract().is_some() && planned.from().is_none() {
             let err = SecretSpecError::ExtractedSecretReadOnly(name.to_string());
             self.record_key_error(
                 AuditAction::Set,
                 &profile_name,
                 name,
-                route.primary().map(str::to_string),
+                planned
+                    .route
+                    .as_ref()
+                    .and_then(|route| route.primary().map(str::to_string)),
                 planned.reference(),
                 &err,
             );
             return Err(err);
         }
+
+        // A derived secret plans no route: its value is produced from other
+        // secrets, so a write has nowhere to go.
+        let Some(route) = &planned.route else {
+            let err = Self::derived_read_only(&planned);
+            self.record_key_error(AuditAction::Set, &profile_name, name, None, None, &err);
+            return Err(err);
+        };
 
         let backend = match self.write_provider_for_route(route, Some(&profile_name)) {
             Ok(backend) => backend,
@@ -5464,7 +5969,32 @@ impl Secrets {
             return Err(err);
         }
 
-        let encoded_value = Self::encoded_for_storage(&planned, &value);
+        // Terminal input represents typed binary values in their declared
+        // encoding. Byte APIs and --from-file already supply logical bytes.
+        let prepared = if encoded_typed_input {
+            Self::prompted_value_for_storage(&planned, name, &value)
+        } else {
+            let valid = if planned.is_typed_stored() && planned.credential("password").is_none() {
+                crate::x509_identity::validate(value.expose_secret(), name)
+            } else {
+                Ok(())
+            };
+            valid.map(|()| Self::encoded_for_storage(&planned, &value))
+        };
+        let encoded_value = match prepared {
+            Ok(value) => value,
+            Err(err) => {
+                self.record_key_error(
+                    AuditAction::Set,
+                    &profile_name,
+                    name,
+                    Some(backend.uri()),
+                    None,
+                    &err,
+                );
+                return Err(err);
+            }
+        };
         let stored_value = encoded_value.as_ref().unwrap_or(&value);
         let result = backend.set(addr, stored_value);
         self.audit_write_result(
@@ -5511,33 +6041,32 @@ impl Secrets {
                 return Err(error);
             }
             Ok(None) => {
-                let available = self.profile_secret_names_unscoped(Some(&profile_name))?;
-                let error = SecretSpecError::SecretNotFound(format!(
-                    "Secret '{name}' is not defined in profile '{profile_name}'. Available secrets: {}",
-                    available.join(", ")
-                ));
+                let error = self.secret_not_defined(name, &profile_name)?;
                 self.record_key_error(AuditAction::Delete, &profile_name, name, None, None, &error);
                 return Err(error);
             }
         };
 
-        let Some(route) = &planned.route else {
-            let error = SecretSpecError::ComposedSecretReadOnly(name.to_string());
-            self.record_key_error(AuditAction::Delete, &profile_name, name, None, None, &error);
-            return Err(error);
-        };
-        if planned.extract().is_some() {
+        if planned.extract().is_some() && planned.from().is_none() {
             let error = SecretSpecError::ExtractedSecretReadOnly(name.to_string());
             self.record_key_error(
                 AuditAction::Delete,
                 &profile_name,
                 name,
-                route.primary().map(str::to_string),
+                planned
+                    .route
+                    .as_ref()
+                    .and_then(|route| route.primary().map(str::to_string)),
                 planned.reference(),
                 &error,
             );
             return Err(error);
         }
+        let Some(route) = &planned.route else {
+            let error = Self::derived_read_only(&planned);
+            self.record_key_error(AuditAction::Delete, &profile_name, name, None, None, &error);
+            return Err(error);
+        };
         let backend = match self.write_provider_for_route(route, Some(&profile_name)) {
             Ok(backend) => backend,
             Err(error) => {
@@ -5616,9 +6145,8 @@ impl Secrets {
         // them once, there) rather than maintaining a second single-secret path.
         match self.resolve_named_within(name, Surface::WholeProfile, |_, value| Ok(value))? {
             NamedResolution::Resolved(secret) => {
-                // `as_path` secrets are materialized and their temp file
-                // persisted during resolution, so a printed path is still valid
-                // after this process exits.
+                // File ownership was handed to the CLI caller (or embedding
+                // process), so returning does not invalidate the printed path.
                 if let Some(value) = secret.value {
                     out.write_all(value.expose_secret())?;
                     if interactive {
@@ -5768,9 +6296,26 @@ impl Secrets {
                                 format!("[{}/{}] Enter value for {}:", i + 1, total, secret_name,);
                             let prompt = inquire::Password::new(&prompt_msg).without_confirmation();
 
-                            let value = SecretBytes::from_utf8(prompt.prompt()?);
+                            let value = SecretBytes::from_utf8(prompt.prompt_checked()?);
 
-                            let encoded_value = Self::encoded_for_storage(&planned, &value);
+                            let encoded_value = match Self::prompted_value_for_storage(
+                                &planned,
+                                secret_name,
+                                &value,
+                            ) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    self.record_key_error(
+                                        AuditAction::Set,
+                                        &profile_display,
+                                        secret_name,
+                                        Some(backend.uri()),
+                                        planned.reference(),
+                                        &error,
+                                    );
+                                    return Err(error);
+                                }
+                            };
                             let stored_value = encoded_value.as_ref().unwrap_or(&value);
                             let address = self.address_for_spec(
                                 &planned,
@@ -6286,7 +6831,7 @@ impl Secrets {
         &self,
         planned: &PlannedSecret,
         profile_name: &str,
-    ) -> Result<Option<SecretBytes>> {
+    ) -> Result<Option<GeneratedValue>> {
         let name = planned.name.as_str();
         let gen_config = match &planned.config().generate {
             Some(config) if config.is_enabled() => config,
@@ -6308,7 +6853,11 @@ impl Secrets {
             }
         };
 
-        let value = crate::generator::generate(secret_type, gen_config)?;
+        let value = if secret_type == "x509_identity" {
+            GeneratedValue::Binary(crate::x509_identity::generate(gen_config)?)
+        } else {
+            GeneratedValue::Text(crate::generator::generate(secret_type, gen_config)?)
+        };
 
         // Store the generated value at the plan's address, through the plan's
         // write route: the same decisions every other write path executes.
@@ -6345,8 +6894,22 @@ impl Secrets {
         // The provider states why a write is refused; wrapping it here would
         // only nest a second "Provider operation failed" prefix.
         backend.check_writable(addr)?;
-        let encoded_value = Self::encoded_for_storage(planned, &value);
-        let stored_value = encoded_value.as_ref().unwrap_or(&value);
+        let encoded_value = match &value {
+            GeneratedValue::Text(value) => Self::encoded_for_storage(planned, value),
+            GeneratedValue::Binary(value) => Some(Self::encode_logical_bytes(
+                planned
+                    .encoding()
+                    .expect("binary generators require a validated encoding"),
+                value.expose_secret(),
+            )),
+        };
+        let stored_value = match (&value, encoded_value.as_ref()) {
+            (_, Some(value)) => value,
+            (GeneratedValue::Text(value), None) => value,
+            (GeneratedValue::Binary(_), None) => {
+                unreachable!("binary generators require a stored encoding")
+            }
+        };
         let set_result = backend.set(addr, stored_value);
         // Generating a secret writes a brand-new value to the provider; record it
         // like any other write so the audit log captures every stored secret.
@@ -6383,9 +6946,9 @@ impl Secrets {
     }
 
     /// Reads one missing value from the controlling terminal during `run`.
-    /// Inquire's crossterm backend opens `/dev/tty` on Unix (and the console
-    /// input handle on Windows) when stdin is redirected, so the child retains
-    /// its original stdin stream. Persistence is deliberately handled by
+    /// The Console backend requires terminal stderr and reads from `/dev/tty`
+    /// on Unix when stdin is redirected, preserving the child's stdin stream.
+    /// Persistence is deliberately handled by
     /// [`Self::try_prompt_secret`], after this input-only step succeeds.
     fn prompt_run_secret(
         &self,
@@ -6399,7 +6962,7 @@ impl Secrets {
             let message = format!("Enter value for {name} (profile: {profile}):");
             let entered = inquire::Password::new(&message)
                 .without_confirmation()
-                .prompt()
+                .prompt_checked()
                 .map_err(|error| match error {
                     inquire::InquireError::NotTTY | inquire::InquireError::IO(_) => {
                         SecretSpecError::PromptUnavailable(name.to_string())
@@ -6492,61 +7055,51 @@ impl Secrets {
         Ok(value)
     }
 
-    /// Writes secret bytes to a temporary file and returns the file handle and path
-    ///
-    /// # Arguments
-    ///
-    /// * `secret` - The secret bytes to write
-    ///
-    /// # Returns
-    ///
-    /// A tuple containing the temporary file handle and the path as a string
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the temporary file cannot be created or written to
-    fn write_secret_to_temp_file(
+    /// The read-only error for a secret that plans no route: a `from` secret
+    /// names the source to change, a composed one has no single source.
+    fn derived_read_only(planned: &PlannedSecret) -> SecretSpecError {
+        match planned.from() {
+            Some(source) => SecretSpecError::DerivedSecretReadOnly {
+                name: planned.name.clone(),
+                from: source.to_string(),
+            },
+            None => SecretSpecError::ComposedSecretReadOnly(planned.name.clone()),
+        }
+    }
+
+    /// Materialize logical bytes in the selected storage, or invoke the caller's
+    /// explicit materializer. File-lease and custom failures never fall back to disk.
+    fn materialize_secret_file(
         &self,
         secret: &[u8],
-    ) -> Result<(tempfile::NamedTempFile, String)> {
-        use std::io::Write;
-
-        let mut temp_file = tempfile::NamedTempFile::new().map_err(SecretSpecError::Io)?;
-
-        temp_file.write_all(secret).map_err(SecretSpecError::Io)?;
-
-        // Flush to ensure the data is written
-        temp_file.flush().map_err(SecretSpecError::Io)?;
-
-        // Set restrictive permissions (0o400) so only the owner can read
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = temp_file
-                .as_file()
-                .metadata()
-                .map_err(SecretSpecError::Io)?
-                .permissions();
-            perms.set_mode(0o400);
-            temp_file
-                .as_file()
-                .set_permissions(perms)
-                .map_err(SecretSpecError::Io)?;
+        suffix: Option<&str>,
+        storage: &crate::file_lease::FileStorage,
+    ) -> Result<(Option<crate::file_lease::SecretFile>, String)> {
+        if let Some(materialize) = &self.as_path_materializer {
+            let path = materialize(secret, suffix)?;
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Custom as_path materializer must return an absolute path",
+                )
+                .into());
+            }
+            let path = path.into_os_string().into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Custom as_path materializer must return a UTF-8 path",
+                )
+            })?;
+            return Ok((None, path));
         }
 
-        // Get the path as a string
-        let path_str = temp_file
+        let file = storage.materialize(secret, suffix)?;
+        let path = file
             .path()
             .to_str()
-            .ok_or_else(|| {
-                SecretSpecError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Temporary file path is not valid UTF-8",
-                ))
-            })?
-            .to_string();
-
-        Ok((temp_file, path_str))
+            .ok_or_else(|| io::Error::other("Non-UTF-8 secret file path"))?
+            .to_owned();
+        Ok((Some(file), path))
     }
 
     /// Validates all secrets in the specification
@@ -6612,12 +7165,12 @@ impl Secrets {
     /// the authoritative output other-language SDKs consume over the C ABI.
     ///
     /// Unlike [`Self::validate`], the returned payload **carries secret
-    /// values** (or, for `as_path` secrets, the path to a persisted temp file).
+    /// values** (or, for `as_path` secrets, a path in the selected file storage).
     /// Treat its bytes as sensitive. When a required secret is missing the
     /// resolution failed: `secrets` is empty and `missing_required` is
     /// populated, mirroring the derive crate's `load()`.
     ///
-    /// `as_path` temp files are persisted so the returned paths stay valid for
+    /// `as_path` files are handed to the embedding process so paths stay valid for
     /// the caller; this is a one-shot boundary and the caller owns their
     /// lifetime thereafter.
     /// Inline values must be UTF-8; use [`Self::resolve_bytes`] for arbitrary bytes.
@@ -6630,7 +7183,7 @@ impl Secrets {
     /// Resolve inline values as arbitrary bytes (0.21+).
     ///
     /// Like [`Self::resolve`], but without converting inline values to text.
-    /// `as_path` values still return paths to persisted temporary files.
+    /// `as_path` values return paths in the selected file storage.
     pub fn resolve_bytes(&self) -> Result<ResolveResponse<SecretBytes>> {
         self.resolve_impl(true, |_, value| Ok(value))
     }
@@ -6676,7 +7229,7 @@ impl Secrets {
     /// looks at the rest of it.
     ///
     /// Like [`Self::resolve`], this carries the value, mints a generatable
-    /// secret, and persists an `as_path` temp file so the returned path outlives
+    /// secret, and hands an `as_path` file to the embedding process so its path outlives
     /// the call. Treat the payload as sensitive.
     /// Inline values must be UTF-8; use [`Self::resolve_named_bytes`] for arbitrary bytes.
     ///
@@ -6706,6 +7259,26 @@ impl Secrets {
     /// as [`Self::resolve_named`], without requiring inline UTF-8.
     pub fn resolve_named_bytes(&self, name: &str) -> Result<NamedResolution<SecretBytes>> {
         self.resolve_named_within(name, Surface::Scoped, |_, value| Ok(value))
+    }
+
+    /// Read one inline secret as bytes (0.22+).
+    ///
+    /// Uses the same scope and missing-value outcomes as [`Self::resolve_named_bytes`].
+    /// Returns an error if the secret or any dependency uses `as_path`, or if
+    /// a missing value would require generation. Existing generated values can
+    /// be read. This method skips provider cache updates and temporary file
+    /// creation. Reads are still audited.
+    pub fn resolve_named_bytes_read_only(
+        &self,
+        name: &str,
+    ) -> Result<NamedResolution<SecretBytes>> {
+        self.resolve_named_owned_within(
+            name,
+            Surface::Scoped,
+            Materialize::ReadOnlyInline,
+            |_, value| Ok(value),
+        )?
+        .into_embedded(self.detached_file_owner)
     }
 
     /// Named resolution retaining every materialized file owner, as the
@@ -6779,7 +7352,9 @@ impl Secrets {
     ) -> Result<StoredSecret> {
         with_ipc_audit_purpose(purpose, || {
             self.require_ipc_surface(AuditAction::Set, name)?;
-            self.store_secret_with_input(name, |_| Ok(SecretBytes::from_utf8(value)))
+            // IPC carries text, so typed binary values use their declared
+            // encoding just as they do in `set_text` and inline reads.
+            self.store_secret_with_input(name, |_| Ok(SecretBytes::from_utf8(value)), true)
         })
     }
 
@@ -6829,8 +7404,17 @@ impl Secrets {
         surface: Surface,
         convert: impl FnOnce(&str, SecretBytes) -> Result<T>,
     ) -> Result<NamedResolution<T>> {
+        if self.as_path_materializer.is_some() {
+            // Named compositions can contain paths from hidden dependencies.
+            // NamedResolution cannot retain the callback that owns those paths.
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Custom as_path resources require a live owner and cannot be persisted",
+            )
+            .into());
+        }
         self.resolve_named_owned_within(name, surface, Materialize::Values, convert)?
-            .into_embedded()
+            .into_embedded(self.detached_file_owner)
     }
 
     fn resolve_named_owned_within<T>(
@@ -7089,13 +7673,18 @@ impl Secrets {
                 );
             }
 
-            if include_values {
-                validated.keep_temp_files()?;
-            }
+            let file_lease_id = if include_values {
+                crate::file_lease::retain_group(
+                    validated.keep_files_for(self.detached_file_owner)?,
+                )?
+            } else {
+                None
+            };
             let mut missing_optional = validated.missing_optional.clone();
             missing_optional.sort();
 
             Ok(ResolveResponse {
+                file_lease_id,
                 schema_version: RESOLVE_SCHEMA_VERSION,
                 provider: validated.resolved.provider.clone(),
                 profile: validated.resolved.profile.clone(),
@@ -7116,6 +7705,7 @@ impl Secrets {
                 let mut missing_optional = errors.missing_optional.clone();
                 missing_optional.sort();
                 Ok(ResolveResponse {
+                    file_lease_id: None,
                     schema_version: RESOLVE_SCHEMA_VERSION,
                     provider: errors.provider.clone(),
                     profile: errors.profile.clone(),
@@ -7295,10 +7885,8 @@ impl Secrets {
             if !names.insert(name.to_string()) {
                 return;
             }
-            if let Some(template) = &profile.secrets[name].composition {
-                for dependency in template.dependencies() {
-                    visit(dependency, profile, names);
-                }
+            for dependency in profile.secrets[name].dependencies() {
+                visit(dependency, profile, names);
             }
         }
 
@@ -7326,6 +7914,12 @@ impl Secrets {
             .iter()
             .map(|entry| (entry.name.as_str(), &entry.status))
             .collect();
+        let fetched_from_provider: HashSet<&str> = errors
+            .resolution
+            .iter()
+            .filter(|entry| entry.source_provider.is_some())
+            .map(|entry| entry.name.as_str())
+            .collect();
         let profile = self
             .manifest
             .profile(profile_name)
@@ -7335,22 +7929,59 @@ impl Secrets {
             name: &str,
             profile: &crate::compiled_spec::CompiledProfile,
             statuses: &HashMap<&str, &ResolutionStatus>,
+            fetched_from_provider: &HashSet<&str>,
             promptable: &mut HashSet<String>,
         ) {
-            let Some(template) = &profile.secrets[name].composition else {
+            let secret = &profile.secrets[name];
+            // A stored typed value can be fetched successfully but remain
+            // unresolved because a credential is missing. It is a dependency
+            // node in that state, not a missing leaf: prompting for it would
+            // overwrite the archive that is already present.
+            if secret
+                .config
+                .typed_contract()
+                .is_some_and(|contract| contract.is_stored())
+                && fetched_from_provider.contains(name)
+            {
+                for (_, credential) in secret.config.credential_secrets() {
+                    if statuses.get(credential).copied() != Some(&ResolutionStatus::Resolved) {
+                        visit(
+                            credential,
+                            profile,
+                            statuses,
+                            fetched_from_provider,
+                            promptable,
+                        );
+                    }
+                }
+                return;
+            }
+            if !secret.config.is_derived() {
                 promptable.insert(name.to_string());
                 return;
-            };
-            for dependency in template.dependencies() {
-                if statuses.get(dependency.as_str()).copied() != Some(&ResolutionStatus::Resolved) {
-                    visit(dependency, profile, statuses, promptable);
+            }
+            for dependency in secret.dependencies() {
+                if statuses.get(dependency).copied() != Some(&ResolutionStatus::Resolved) {
+                    visit(
+                        dependency,
+                        profile,
+                        statuses,
+                        fetched_from_provider,
+                        promptable,
+                    );
                 }
             }
         }
 
         let mut promptable = HashSet::new();
         for name in &errors.missing_required {
-            visit(name, profile, &statuses, &mut promptable);
+            visit(
+                name,
+                profile,
+                &statuses,
+                &fetched_from_provider,
+                &mut promptable,
+            );
         }
         let mut promptable: Vec<String> = promptable.into_iter().collect();
         promptable.sort();
@@ -7510,9 +8141,22 @@ impl Secrets {
     /// spec.run(vec!["npm".to_string(), "start".to_string()]).unwrap();
     /// ```
     pub fn run(&self, command: Vec<String>) -> Result<()> {
+        self.run_with_config_env(command, ConfigEnv::Inherit)
+    }
+
+    pub(crate) fn run_with_config_env(
+        &self,
+        command: Vec<String>,
+        config_env: ConfigEnv,
+    ) -> Result<()> {
         self.ensure_reason_for(AuditAction::Run, None)?;
-        let exit_code = self.run_command(command)?;
+        let exit_code = self.run_command_with_config_env(command, config_env)?;
         std::process::exit(exit_code);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_command(&self, command: Vec<String>) -> Result<i32> {
+        self.run_command_with_config_env(command, ConfigEnv::Inherit)
     }
 
     /// Runs a command with secrets injected and returns its exit code.
@@ -7520,7 +8164,11 @@ impl Secrets {
     /// Splitting this out from [`Self::run`] ensures that any temporary files
     /// backing `as_path` secrets are dropped (and removed from disk) before
     /// `std::process::exit` is called — `exit` does not run destructors.
-    pub(crate) fn run_command(&self, command: Vec<String>) -> Result<i32> {
+    fn run_command_with_config_env(
+        &self,
+        command: Vec<String>,
+        config_env: ConfigEnv,
+    ) -> Result<i32> {
         if command.is_empty() {
             return Err(SecretSpecError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7577,13 +8225,19 @@ impl Secrets {
         // already validated the scope (`ensure_secrets` above), so this cannot
         // fail on an unknown scope here.
         let excluded = self.scope_excluded_names()?;
+        let config_excluded = config_env.removed_names();
         // Record which secrets were injected into which command (argv[0] only —
         // arguments may contain secrets). Keys are computed before the spawn but
         // the event is emitted after it so the outcome reflects whether the
         // command actually started.
         let keys: Vec<String> = if self.audit.is_some() {
-            let mut keys: Vec<String> =
-                validation_result.resolved.secrets.keys().cloned().collect();
+            let mut keys: Vec<String> = validation_result
+                .resolved
+                .secrets
+                .keys()
+                .filter(|key| !config_excluded.contains(&key.as_str()))
+                .cloned()
+                .collect();
             keys.sort();
             keys
         } else {
@@ -7597,6 +8251,12 @@ impl Secrets {
         // parent exported is unset in the child rather than merely left out of
         // the overlay. No-ops when no scope is active (`excluded` is empty).
         for key in &excluded {
+            cmd.env_remove(key);
+        }
+        // Apply after the secret overlay so these names are absent even when
+        // declared as application secrets. Only the spawned child is changed;
+        // this invocation and provider subprocesses retain their configuration.
+        for key in config_excluded {
             cmd.env_remove(key);
         }
 
@@ -7636,6 +8296,16 @@ impl Secrets {
         #[cfg(unix)]
         signal_forwarder.start(child.id());
 
+        if let Err(error) = validation_result.handoff_files_to(child.id()) {
+            // A very short-lived consumer can exit before handoff is acknowledged.
+            if let Some(status) = child.try_wait()? {
+                return Ok(command_exit_code(status));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+
         let status = child.wait()?;
         Ok(command_exit_code(status))
     }
@@ -7645,8 +8315,8 @@ impl Secrets {
     /// counterpart to [`Secrets::run`]: it never prompts and errors when a
     /// required secret is missing, so CI can gate on it.
     ///
-    /// `as_path` secrets keep their backing temp files, like [`Secrets::check`],
-    /// so the emitted paths stay valid for whatever consumes the output.
+    /// Temporary files are persisted for the caller to clean up. With opt-in
+    /// file leases (0.22+), paths are handed to the caller's process instead.
     ///
     /// Output is written to `out` rather than directly to stdout, so an SDK/FFI
     /// caller can capture the formatted bytes and a broken pipe surfaces as a
@@ -7690,12 +8360,8 @@ impl Secrets {
             return Err(err);
         }
 
-        // Persist as_path temp files *before* emitting, so a persistence failure
-        // aborts up front rather than after the paths have already been written
-        // out (a consumer captures stdout regardless of the exit code) and the
-        // temp files are then deleted on drop. The path strings already live in
-        // `resolved.secrets`, so keeping first does not change what is emitted.
-        if let Err(e) = validated.keep_temp_files() {
+        // Complete ownership handoff before exposing paths to the consumer.
+        if let Err(e) = validated.keep_files_for(self.detached_file_owner) {
             let err = SecretSpecError::Io(e);
             self.record(
                 AuditAction::Export,
@@ -8933,6 +9599,38 @@ mod encoding_tests {
             assert_eq!(stored.expose_secret(), expected.as_bytes());
         }
     }
+
+    #[test]
+    fn prompted_binary_value_is_decoded_before_canonical_storage() {
+        let generated = crate::x509_identity::generate(&crate::config::GenerateConfig::Options(
+            crate::config::GenerateOptions {
+                san: Some(vec!["dns:localhost".to_string()]),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let canonical = BASE64.encode(generated.expose_secret());
+        let entered = SecretBytes::from_utf8(format!("{canonical}\n"));
+
+        let config = crate::tests::resolve_test_config(HashMap::from([(
+            "TLS_IDENTITY".to_string(),
+            crate::config::Secret {
+                description: Some("identity".to_string()),
+                secret_type: Some("x509_identity".to_string()),
+                ..Default::default()
+            },
+        )]));
+        let spec = Secrets::new(config, None, None, None);
+        let planned = spec
+            .plan_secret("TLS_IDENTITY", "default", None)
+            .unwrap()
+            .unwrap();
+
+        let stored = Secrets::prompted_value_for_storage(&planned, "TLS_IDENTITY", &entered)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expose_secret(), canonical.as_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -9329,5 +10027,93 @@ mod retry_policy_tests {
         assert_eq!(provider.0.unwrap().max_attempts(), 5);
         Secrets::new(config, None, None, None).apply_provider_context(&mut provider, None);
         assert_eq!(provider.0.unwrap(), crate::RetryPolicy::default());
+    }
+}
+
+#[cfg(test)]
+mod resolution_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn typed_identity_and_projections_use_the_earliest_input_deadlines() {
+        let _env = crate::tests::scrub_resolution_env();
+        let config: Config = toml::from_str(
+            r#"
+[project]
+name = "identity-deadlines"
+revision = "1.0"
+[profiles.default]
+ID = { description = "identity", type = "x509_identity", credentials = { password = "PW" } }
+PW = { description = "password" }
+CERT = { description = "certificate", type = "x509_certificate", from = "ID" }
+"#,
+        )
+        .unwrap();
+        let secrets = Secrets::new(config, None, Some("null://".into()), None);
+        let plan = secrets.build_plan(Some("default")).unwrap();
+
+        // Cover missing deadlines, either input expiring first, and expiry
+        // and refresh being governed by different inputs. The value-free
+        // pass uses the same provider metadata and dependency graph as reads.
+        for (identity_expiry, password_expiry, identity_refresh, password_refresh) in [
+            (None, Some(200), None, Some(400)),
+            (Some(100), Some(200), Some(300), Some(400)),
+            (Some(200), Some(100), Some(400), Some(300)),
+            (Some(100), Some(200), Some(400), Some(300)),
+            (Some(100), None, Some(300), None),
+            (None, None, None, None),
+        ] {
+            let mut execution =
+                ResolutionExecution::new(&secrets, &plan, Materialize::None, None, None);
+            execution.fetched_values = HashMap::from([
+                (
+                    "ID".into(),
+                    ProviderValue::new(SecretBytes::from_utf8("unused"), identity_expiry),
+                ),
+                (
+                    "PW".into(),
+                    ProviderValue::new(SecretBytes::from_utf8("password"), password_expiry),
+                ),
+            ]);
+            for (name, refresh) in [("ID", identity_refresh), ("PW", password_refresh)] {
+                if let Some(refresh) = refresh {
+                    execution.refreshes.insert(name.into(), refresh);
+                }
+            }
+            execution.resolve_provider_backed_values().unwrap();
+            execution.resolve_derived_values().unwrap();
+
+            let expected_expiry = identity_expiry.into_iter().chain(password_expiry).min();
+            let expected_refresh = identity_refresh.into_iter().chain(password_refresh).min();
+            for name in ["ID", "CERT"] {
+                assert_eq!(
+                    execution.secret_expiries.get(name).copied(),
+                    expected_expiry
+                );
+                assert_eq!(execution.refreshes.get(name).copied(), expected_refresh);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod run_file_handoff_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn run_handoff_preserves_existing_owned_results() {
+        let _env = crate::tests::scrub_resolution_env();
+        let config: Config = toml::from_str("[project]\nname='run-owner'\nrevision='1.0'\nrequire_reason=false\n[profiles.default]\nKEY={description='key',default='fixture',as_path=true}\n").unwrap();
+        let mut spec = Secrets::new(config, None, Some("null://".into()), None);
+        spec.set_file_storage(crate::FileStorageMode::FileLease);
+        let first = spec.validate().unwrap().unwrap();
+        let path = first.resolved.secrets["KEY"].try_as_utf8().unwrap();
+        assert_eq!(
+            spec.run_command_with_config_env(vec!["true".into()], ConfigEnv::Inherit)
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"fixture");
     }
 }

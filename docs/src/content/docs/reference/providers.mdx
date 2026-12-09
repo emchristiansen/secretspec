@@ -324,6 +324,7 @@ protonpass://Work/{project}/{profile}/{key}        # Custom vault and title temp
 **Features**: Read/write, end-to-end encryption, cloud sync, vault organisation, PAT-based CI auth
 **Prerequisites**: `pass-cli`, authenticated with `pass-cli login` (or `pass-cli login --pat $PAT` for CI)
 **Storage**: Note item titled `{project}/{profile}/{key}` inside the configured vault
+**References**: `ref = { item = "<title>" }` reads an item's note; adding `field = "password"` (or any `pass-cli` field name) reads that field of any item type (0.22+)
 
 `pass-cli` ships backward incompatible changes in patch releases without
 advance notice, so a CLI upgrade can break secret resolution on its own.
@@ -632,7 +633,7 @@ configure the CLI themselves and SecretSpec verifies the setting matches before
 each operation. See the [provider guide](/providers/bw/#self-hosted-servers).
 
 **Features**: Read/write, all vault item types (logins, cards, identities, SSH keys, secure notes), organization/collection addressing by name or ID, field selection, `ref = { item, field }` mapping in `secretspec.toml`, declaration discovery through `init --from` (0.18+)
-**Prerequisites**: Bitwarden CLI (`bw`), signed in and unlocked (`BW_SESSION` env var), self-hosted servers set with `bw config server` before login, build with `--features bw`
+**Prerequisites**: Bitwarden CLI (`bw`), signed in and unlocked (`BW_SESSION` env var or a [`session` provider credential](/providers/bw/#provider-credentials) in 0.22+), self-hosted servers set with `bw config server` before login, build with `--features bw`
 **Storage**: One vault item per secret; convention title `secretspec/{project}/{profile}/{key}` (0.20+, customizable with `?folder=`), with per-type default fields unless `?field=` or a `ref` mapping selects one
 
 ## Bitwarden Secrets Manager Provider
@@ -797,8 +798,8 @@ sops://secrets/{project}/{profile}.enc.json
 sops://secrets/{project}/.env.{profile}.enc?format=dotenv
 ```
 
-**Features**: Read/write, YAML, JSON, dotenv, and INI files, SOPS key-service
-support, and profile-aware templated paths
+**Features**: Read/write, delete (0.22+), YAML, JSON, dotenv, and INI files,
+SOPS key-service support, and profile-aware templated paths
 **Prerequisites**: The `sops` CLI and the required SOPS key configuration;
 build with `--features sops` (0.17+)
 **Authentication**: SOPS environment variables or the
