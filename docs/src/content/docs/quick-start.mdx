@@ -4,6 +4,7 @@ description: Get up and running with SecretSpec in minutes
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import VersionCompatibility from '@cachix/site-kit/ui/VersionCompatibility.astro';
 
 ## Installation
 
@@ -19,8 +20,27 @@ $ curl -sSL https://install.secretspec.dev | sh
 SecretSpec 0.20+ provides static musl CLI binaries for x64 and arm64 Linux, so
 the installer works directly on Alpine without a glibc compatibility layer.
 
+### Install a specific version
+
+Put the release version in the installer URL to pin an installation:
+
+```bash
+$ curl -fsSL https://install.secretspec.dev/v0.21.1 | sh
+```
+
+Include the leading `v`. The URL redirects to that release's own
+installer, so it also works for older releases that include an installer asset.
+The URL without a version still installs the latest release. A missing release
+returns an error instead of falling back to the latest release.
+
+You can also fetch the release installer directly from GitHub:
+
+```bash
+$ curl -fsSL https://github.com/cachix/secretspec/releases/download/v0.21.1/secretspec-installer.sh | sh
+```
+
 The static installer also installs `secretspec-update`. Run it to install the
-latest SecretSpec release:
+latest SecretSpec release, even if the original installation was pinned:
 
 ```bash
 $ secretspec-update
@@ -63,6 +83,28 @@ Add to your `devenv.nix`:
 ```bash
 $ nix-env -iA secretspec -f https://github.com/NixOS/nixpkgs/tarball/nixpkgs-unstable
 ```
+
+</TabItem>
+<TabItem label="Docker (0.22+)">
+
+<VersionCompatibility version="0.22" />
+
+Copy the static binary into your Linux image from GitHub Container Registry:
+
+```dockerfile
+FROM ghcr.io/cachix/secretspec:0.22.0 AS secretspec-bin
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates
+COPY --from=secretspec-bin /secretspec /usr/local/bin/secretspec
+```
+
+The image supports `linux/amd64` and `linux/arm64` and contains only
+`/secretspec`. It works with both musl and glibc Linux images. Version tags omit
+the leading `v`; only stable releases are published, starting with 0.22.0.
+
+Keep CA certificates in your application image for HTTPS providers. Providers
+that call external tools also need those tools installed. The image has no
+shell, credential helpers, or standalone updater.
 
 </TabItem>
 </Tabs>

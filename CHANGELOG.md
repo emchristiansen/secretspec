@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.22.0] - 2026-12-08
+
+SecretSpec 0.22 improves cleanup for secret files. The release also includes provider security fixes, an Elixir SDK, and versioned container images.
 
 ### Added
 
@@ -18,6 +20,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OP_SERVICE_ACCOUNT_TOKEN`, fails without running `op` when either Connect
   variable is unset or empty, and refuses writes and account-only commands.
   Connect can lag the account, so a value read this way is not proven current.
+
+- On macOS, memory-backed file exports from separate processes now share RAM volumes when they have the same owner.
+
+- Vault and OpenBao (0.22+) read KV fields that hold a JSON object, array,
+  number, or boolean as JSON text instead of reporting the secret as missing.
+  Use `extract` to select a nested value.
+
+- The Rust SDK's `resolve_named_bytes_read_only` (0.22+)
+  resolves inline bytes without generating missing secrets, materializing
+  files or changing provider cache entries. If a provider cache is empty or
+  stale, it reads from the source without creating or replacing the entry.
+
+- File delivery (0.22+) uses private temporary files by default, without a
+  helper, on Windows, Linux, and macOS. Opt into process-owned memory-backed
+  files through Rust's `Secrets::set_file_storage` API. Leased storage uses the
+  published
+  [`file-lease`](https://crates.io/crates/file-lease) crate: locked, sealed memfds
+  on Linux and shared RAM volumes with crash recovery on macOS. Leased files
+  keep typed extensions such as `.pem` on both platforms. Lease failures
+  never fall back to disk. Owned Rust results retain files across clones, and
+  leases can be handed to a consuming process. Language SDKs and Rust one-shot
+  results can explicitly release files, including hidden dependencies, with
+  their cleanup methods. `ResolveResponse` gains a public `file_lease_id` field
+  and a `close()` method, so code constructing it with a struct literal must
+  set the new field.
+
+- Rust embedders can supply an `as_path` materializer (0.22+) to deliver logical
+  secret bytes directly into caller-owned resources. Composed values use the
+  custom paths, and resolved values retain their owners. PHP's new
+  `ResolvedSecret::open()` reads file secrets into memory-only streams,
+  including Linux memfd paths that PHP's ordinary file functions cannot open.
+
+- The SOPS provider supports deleting secrets (0.22+). `secretspec delete` and
+  `secretspec import --delete-source` remove the value
+  a read would return and leave the other keys in the file. A missing key or
+  file is left unchanged. Mapping branches are refused to protect unrelated
+  secrets. Imports refuse source and destination addresses that resolve to
+  the same file and key, including equivalent SOPS URIs and legacy layouts.
+
+- Minimal container images (0.22+) at `ghcr.io/cachix/secretspec`, containing
+  the static Linux binary at `/secretspec` for amd64 and arm64. Copy the binary
+  into your own image using a versioned image tag.
+
+- `secretspec add` accepts `--optional` and `--required` (0.22+) to override
+  profile defaults when declaring a secret. Omitting both keeps the defaults.
+
+- `secretspec run --config-env=clear` removes the manifest, profile, provider,
+  scope, and reason environment overrides from the spawned child. The default,
+  `--config-env=inherit`, preserves existing inheritance behavior.
+
+- Rust integrations can implement the awaitable `AsyncProvider` trait or use
+  `AsyncProviderAdapter` to call existing providers without blocking async tasks.
+  `SyncProviderAdapter` exposes native async backends to the existing sync API;
+  `ProviderBase` carries their shared configuration and identity.
+  Async SDK, HTTP, and external IPC providers implement the trait directly,
+  retaining batch reads, metadata, authentication, and retry behavior. The
+  async URI factory selects native implementations automatically, and its boxed
+  providers can be passed to `SyncProviderAdapter`. External IPC sessions remain
+  usable across async and sync calls and after the caller's runtime is dropped.
+
+- Bitwarden Password Manager can load its `session` credential from another
+  provider, such as keyring, instead of requiring `BW_SESSION` in the shell.
+
+- Proton Pass refs accept `field` to read any field of an existing item, such
+  as `ref = { item = "test-item", field = "password" }` for a login's
+  password, a custom field, or `Section.field`. Refs with a `field` are
+  read-only, because `pass-cli` can only update a field by taking its value as
+  a command-line argument, visible to other local users in the process list.
+
+- Select the profile for `secretspec import` with `--profile` or `-P`,
+  including when moving secrets with `--delete-source`.
+
+- Pin static binary installations using a version in the installer URL, such
+  as `https://install.secretspec.dev/v0.21.1`. The URL without a version still
+  installs the latest release.
+
+- Generate passphrases, BIP-39 mnemonics, WireGuard private keys, signing JWKs,
+  age identities, and self-signed P-256 X.509 identities. Derive keys,
+  certificates, chains, and password-protected PKCS#12 archives from a declared
+  identity with `from`, `format`, and `credentials`, or select JSON/INI fields
+  from another declared secret with `from` and `extract`. Dependencies resolve
+  in order and scopes include hidden inputs without exposing their values.
 
 - Provider reads now retry recognized transient failures with bounded exponential
   backoff, including CLI providers such as BWS. Set `[defaults.retry].max_attempts`
@@ -32,7 +116,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `secretspec.toml` document with `str::parse` and read its declarations
   directly. Parsing from a string does not resolve `extends`.
 
+- **Elixir SDK (0.22+)** (`secretspec-ex`) adds a pure Elixir client for
+  `secretspec.resolver/1`. It launches `secretspec serve` directly and requires
+  a compatible SecretSpec executable.
+
 ### Fixed
+
+- On Windows, file secrets work when the system temporary directory has shared
+  permissions. SecretSpec creates its secret-file directory with private access.
+
+- Malformed dotenv files and age-decrypted dotenv content no longer expose
+  secret-bearing source text in provider warnings or error diagnostics.
+  In Rust, `SecretSpecError::Dotenv` now contains a sanitized message instead
+  of the raw dotenv parser error.
+
+- The Node SDK reports both the local native addon error and the platform
+  package error when neither can be loaded.
+
+- Rust provider wrappers preserve the underlying provider's diagnostic from
+  `Provider::deletion_unsupported()`. (#554)
+
+- The KeePass provider compiles in Rust projects that already depend on
+  AES 0.8. (#567)
+
+- Updated provider dependencies with security fixes for Azure Key Vault,
+  TLS certificate validation, and HTTP/2 response handling.
+
+- Commands now finish and forward termination signals in restricted Unix
+  sandboxes that block socket wake-ups.
+
+- Interactive prompts now return an error when stderr is piped or redirected
+  instead of hanging and consuming a CPU core.
+
+- 1Password: `ref` coordinates whose vault, item, section, or field contain
+  characters that `op://` references cannot express (for example `:` in a vault
+  name or `/` in an item title) are now read through `op item get` instead of
+  failing. Other references keep using `op read` and `op inject`.
+
+- 1Password Secure Notes written by `secretspec set` and `secretspec import`
+  now conceal the `value` field in the 1Password app. Updating a secret also
+  conceals a text `value` field stored by an earlier version.
+
+- Undeclared secrets in `set`, `delete`, and `cache clear NAME` now report the
+  profile and available secrets without a duplicated "Secret ... not found"
+  wrapper. Rust callers receive `SecretSpecError::SecretNotDefined` for these
+  errors; their `kind()` remains `secret_not_found`.
+
+- Scaleway: `secretspec set` on a secret that already exists adds a new version
+  instead of failing with HTTP 400 "cannot have same secret name in same path".
+
+- KDBX saves use the correct `DeletionTime` XML element, keeping databases
+  compatible with KeePass clients that strictly validate deletion metadata.
+
+- IPC writes of X.509 identities decode their declared text encoding before
+  storage, so protected and unprotected archives round-trip without corruption.
+
+- Imported X.509 identities accept self-issued certificates signed by a distinct
+  issuer with the same name and preserve supplementary Unicode in certificate
+  subjects for both leaf and issuer certificates when exporting PKCS#12,
+  including in builds using published dependencies.
+  Scoped explanations redact hidden derivation
+  source names.
+
+- X.509 identity generation, validation, and PKCS#12 conversion no longer
+  build or require OpenSSL. PKCS#12 passwords currently support the Unicode Basic
+  Multilingual Plane; unsupported characters produce a clear credential error.
+
+- Stored X.509 identities and their derived secrets retain credential expiry
+  and refresh deadlines so SDK consumers refresh them when their inputs change.
 
 - Secret declarations now warn about ignored unknown fields, with a suggestion
   to use `composed` when `compose` is misspelled and a note that the field may
@@ -63,6 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Infisical, Cloudflare, Scaleway, Setec, or external providers are used from
   inside a current-thread Tokio runtime, such as
   `#[tokio::main(flavor = "current_thread")]` or `#[tokio::test]`.
+
+- `secretspec check` no longer leaves decrypted `as_path` secret files in the
+  temporary directory. It never printed their paths, so nothing could use
+  them.
 
 ## [0.21.1] - 2026-09-27
 

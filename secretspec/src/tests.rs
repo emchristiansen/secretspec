@@ -2893,17 +2893,104 @@ fn test_set_with_undefined_secret() {
     let spec = Secrets::new(project_config, Some(global_config), None, None);
 
     // Test setting an undefined secret - env provider is read-only,
-    // but we should get the SecretNotFound error before the provider error
+    // but we should get the SecretNotDefined error before the provider error
     let result = spec.set_text("UNDEFINED_SECRET", "test_value");
 
     assert!(result.is_err());
     match result {
-        Err(SecretSpecError::SecretNotFound(msg)) => {
-            assert!(msg.contains("UNDEFINED_SECRET"));
-            assert!(msg.contains("not defined in profile"));
-            assert!(msg.contains("DEFINED_SECRET"));
+        Err(error @ SecretSpecError::SecretNotDefined { .. }) => {
+            assert_eq!(
+                error.to_string(),
+                "Secret 'UNDEFINED_SECRET' is not defined in profile 'default'. Available secrets: DEFINED_SECRET"
+            );
         }
-        _ => panic!("Expected SecretNotFound error"),
+        _ => panic!("Expected SecretNotDefined error"),
+    }
+}
+
+#[test]
+fn undeclared_mutations_report_profile_and_inherited_names_without_scope_filtering() {
+    let _env = scrub_resolution_env();
+    let config: Config = toml::from_str(
+        r#"
+[project]
+name = "undeclared-test"
+revision = "1.0"
+require_reason = false
+
+[profiles.default]
+Z_INHERITED = { description = "Inherited secret" }
+
+[profiles.production]
+A_LOCAL = { description = "Local secret" }
+
+[scopes.local]
+secrets = ["A_LOCAL"]
+"#,
+    )
+    .unwrap();
+
+    for scope in [None, Some("local"), Some("undefined-scope")] {
+        // A broken provider also proves name validation happens before access.
+        let mut spec = Secrets::new(
+            config.clone(),
+            None,
+            Some("undefined-provider://".into()),
+            Some("production".into()),
+        );
+        if let Some(scope) = scope {
+            spec.set_scope(scope);
+        }
+        let (logger, lines) = crate::audit::test_support::collecting_logger();
+        spec.set_audit_for_test(logger);
+
+        for error in [
+            spec.set_text("UNDECLARED", "value").unwrap_err(),
+            spec.set_with_input("UNDECLARED", |_| panic!("input read before validation"))
+                .unwrap_err(),
+            spec.delete("UNDECLARED").unwrap_err(),
+            spec.clear_cache(Some("UNDECLARED")).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "Secret 'UNDECLARED' is not defined in profile 'production'. Available secrets: A_LOCAL, Z_INHERITED"
+            );
+            assert_eq!(error.kind(), "secret_not_found");
+            let SecretSpecError::SecretNotDefined {
+                name,
+                profile,
+                available,
+            } = error
+            else {
+                panic!("expected SecretNotDefined, got {error:?}");
+            };
+            assert_eq!(name, "UNDECLARED");
+            assert_eq!(profile, "production");
+            assert_eq!(available, ["A_LOCAL", "Z_INHERITED"]);
+        }
+
+        let events = audit_events(&lines);
+        for action in ["set", "delete"] {
+            let attempts: Vec<_> = events
+                .iter()
+                .filter(|event| event["action"] == action)
+                .collect();
+            assert_eq!(attempts.len(), if action == "set" { 2 } else { 1 });
+            for event in attempts {
+                assert_eq!(event["outcome"], "error");
+                assert_eq!(event["error_kind"], "secret_not_found");
+                assert!(event.get("provider").is_none());
+            }
+        }
+
+        spec.set_profile("undefined-profile");
+        for error in [
+            spec.set_text("UNDECLARED", "value").unwrap_err(),
+            spec.delete("UNDECLARED").unwrap_err(),
+            spec.clear_cache(Some("UNDECLARED")).unwrap_err(),
+        ] {
+            assert!(matches!(error, SecretSpecError::InvalidProfile(_)));
+        }
     }
 }
 
@@ -5206,7 +5293,7 @@ CERT_DATA = { description = "Certificate data", as_path = true }
     let file_content = fs::read_to_string(&cert_path).unwrap();
     assert_eq!(file_content, secret_value);
 
-    // Clean up manually
+    // Kept temporary files belong to the caller.
     fs::remove_file(&cert_path).unwrap();
 }
 
@@ -6383,6 +6470,10 @@ fn test_config_rejects_invalid_openpgp_generation_options() {
         r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", algorithm = "ed25519", bits = 3072 } }"#,
         r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", algorithm = "rsa", bits = 1024 } }"#,
         r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", algorithm = "rsa", bits = 16384 } }"#,
+        r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", length = 1 } }"#,
+        r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", bytes = 1 } }"#,
+        r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", charset = "ascii" } }"#,
+        r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", command = "echo ignored" } }"#,
     ] {
         let toml_content = format!(
             "[project]\nname = \"test-gen\"\nrevision = \"1.0\"\n\n[profiles.default]\n{declaration}\n"
@@ -6429,12 +6520,89 @@ fn test_config_rejects_invalid_ssh_generation_options() {
         r#"KEY = { description = "Key", type = "ssh_private_key", generate = { algorithm = "rsa", bits = 16384 } }"#,
         r#"KEY = { description = "Key", type = "ssh_private_key", generate = { comment = "bad\ncomment" } }"#,
         r#"KEY = { description = "Key", type = "ssh_private_key", generate = { user_id = "Bot" } }"#,
+        r#"KEY = { description = "Key", type = "ssh_private_key", generate = { length = 1 } }"#,
+        r#"KEY = { description = "Key", type = "ssh_private_key", generate = { bytes = 1 } }"#,
+        r#"KEY = { description = "Key", type = "ssh_private_key", generate = { charset = "ascii" } }"#,
+        r#"KEY = { description = "Key", type = "ssh_private_key", generate = { command = "echo ignored" } }"#,
         r#"KEY = { description = "Key", type = "openpgp_private_key", generate = { user_id = "Bot", comment = "ssh-only" } }"#,
     ] {
         let toml_content = format!(
             "[project]\nname = \"test-gen\"\nrevision = \"1.0\"\n\n[profiles.default]\n{declaration}\n"
         );
         assert!(parse_spec_from_str(&toml_content, None).is_err());
+    }
+}
+
+#[test]
+fn test_config_parses_additional_credential_generators() {
+    let toml_content = r#"
+[project]
+name = "test-gen"
+revision = "1.0"
+
+[profiles.default]
+RECOVERY = { description = "Recovery phrase", type = "passphrase", generate = { words = 8, separator = "." } }
+WALLET_SEED = { description = "Wallet recovery mnemonic", type = "mnemonic", generate = { algorithm = "bip39", words = 24, language = "english" } }
+WG_KEY = { description = "WireGuard key", type = "wireguard_private_key", generate = true }
+JWT_KEY = { description = "JWT key", type = "jwk_private_key", generate = { algorithm = "p256", kid = "release-2026" } }
+AGE_KEY = { description = "age identity", type = "age_identity", generate = true }
+"#;
+    let config = parse_spec_from_str(toml_content, None).unwrap();
+    let profile = &config.profiles["default"];
+
+    let Some(GenerateConfig::Options(passphrase)) = &profile.secrets["RECOVERY"].generate else {
+        panic!("expected passphrase options");
+    };
+    assert_eq!(passphrase.words, Some(8));
+    assert_eq!(passphrase.separator.as_deref(), Some("."));
+
+    let Some(GenerateConfig::Options(mnemonic)) = &profile.secrets["WALLET_SEED"].generate else {
+        panic!("expected mnemonic options");
+    };
+    assert_eq!(mnemonic.algorithm.as_deref(), Some("bip39"));
+    assert_eq!(mnemonic.words, Some(24));
+    assert_eq!(mnemonic.language.as_deref(), Some("english"));
+
+    let Some(GenerateConfig::Options(jwk)) = &profile.secrets["JWT_KEY"].generate else {
+        panic!("expected JWK options");
+    };
+    assert_eq!(jwk.algorithm.as_deref(), Some("p256"));
+    assert_eq!(jwk.kid.as_deref(), Some("release-2026"));
+
+    for name in ["WG_KEY", "AGE_KEY"] {
+        assert!(matches!(
+            profile.secrets[name].generate,
+            Some(GenerateConfig::Bool(true))
+        ));
+    }
+}
+
+#[test]
+fn test_config_rejects_invalid_additional_credential_generation_options() {
+    for declaration in [
+        r#"KEY = { description = "Key", type = "passphrase", generate = { words = 5 } }"#,
+        r#"KEY = { description = "Key", type = "passphrase", generate = { separator = "" } }"#,
+        r#"KEY = { description = "Key", type = "passphrase", generate = { algorithm = "rsa" } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { words = 11 } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { words = 13 } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { words = 25 } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { algorithm = "electrum" } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { language = "spanish" } }"#,
+        r#"KEY = { description = "Key", type = "mnemonic", generate = { separator = "-" } }"#,
+        r#"KEY = { description = "Key", type = "jwk_private_key", generate = { algorithm = "ed25519", bits = 3072 } }"#,
+        r#"KEY = { description = "Key", type = "jwk_private_key", generate = { algorithm = "rsa", bits = 1024 } }"#,
+        r#"KEY = { description = "Key", type = "jwk_private_key", generate = { algorithm = "secp256k1" } }"#,
+        r#"KEY = { description = "Key", type = "jwk_private_key", generate = { kid = " " } }"#,
+        r#"KEY = { description = "Key", type = "wireguard_private_key", generate = { bytes = 32 } }"#,
+        r#"KEY = { description = "Key", type = "age_identity", generate = { algorithm = "x25519" } }"#,
+    ] {
+        let toml_content = format!(
+            "[project]\nname = \"test-gen\"\nrevision = \"1.0\"\n\n[profiles.default]\n{declaration}\n"
+        );
+        assert!(
+            parse_spec_from_str(&toml_content, None).is_err(),
+            "accepted invalid declaration: {declaration}"
+        );
     }
 }
 
@@ -6823,6 +6991,7 @@ DB_PASSWORD = { description = "Password", type = "password", generate = true }
 API_TOKEN = { description = "Token", type = "hex", generate = { bytes = 16 } }
 SESSION_KEY = { description = "Session", type = "base64", generate = { bytes = 24 } }
 REQUEST_ID = { description = "ID", type = "uuid", generate = true }
+WALLET_RECOVERY = { description = "Wallet recovery mnemonic", type = "mnemonic", generate = true }
 "#;
     fs::write(&config_file, toml_content).unwrap();
 
@@ -6845,6 +7014,7 @@ REQUEST_ID = { description = "ID", type = "uuid", generate = true }
     assert!(validated.resolved.secrets.contains_key("API_TOKEN"));
     assert!(validated.resolved.secrets.contains_key("SESSION_KEY"));
     assert!(validated.resolved.secrets.contains_key("REQUEST_ID"));
+    assert!(validated.resolved.secrets.contains_key("WALLET_RECOVERY"));
 
     // Verify types
     let pw = validated
@@ -6874,6 +7044,17 @@ REQUEST_ID = { description = "ID", type = "uuid", generate = true }
         .unwrap();
     assert_eq!(uuid.len(), 36);
     assert!(uuid.contains('-'));
+
+    let mnemonic = validated
+        .resolved
+        .secrets
+        .get("WALLET_RECOVERY")
+        .unwrap()
+        .try_as_utf8()
+        .unwrap();
+    let parsed = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, mnemonic)
+        .expect("resolved mnemonic must have a valid BIP-39 checksum");
+    assert_eq!(parsed.word_count(), 24);
 }
 
 #[test]
@@ -6948,6 +7129,9 @@ fn test_resolve_secret_config_merges_type_and_generate() {
             encoding: None,
             extract: None,
             secret_type: Some("password".to_string()),
+            format: None,
+            from: None,
+            credentials: None,
             generate: Some(crate::config::GenerateConfig::Bool(true)),
             prompt: None,
         },
@@ -8567,7 +8751,7 @@ fn set_input_is_not_read_when_write_preflight_fails() {
     let error = spec
         .set_with_input("UNDEFINED", |_| panic!("input read before name validation"))
         .unwrap_err();
-    assert!(matches!(error, SecretSpecError::SecretNotFound(_)));
+    assert!(matches!(error, SecretSpecError::SecretNotDefined { .. }));
 
     let error = spec
         .set_with_input("REQUIRED", |_| {
@@ -9043,7 +9227,7 @@ fn audit_set_undefined_records_error() {
 
     assert!(matches!(
         spec.set_text("UNDEFINED", "v"),
-        Err(SecretSpecError::SecretNotFound(_))
+        Err(SecretSpecError::SecretNotDefined { .. })
     ));
 
     let events = audit_events(&lines);
@@ -10204,12 +10388,12 @@ secrets = ["DATABASE_URL", "SENTRY_DSN"]
         let err = spec
             .set_text("UNDEFINED", "v")
             .expect_err("an undeclared secret cannot be written");
-        let SecretSpecError::SecretNotFound(msg) = err else {
-            panic!("expected SecretNotFound, got {err:?}");
+        let SecretSpecError::SecretNotDefined { available, .. } = err else {
+            panic!("expected SecretNotDefined, got {err:?}");
         };
         assert!(
-            msg.contains("QUEUE_TOKEN"),
-            "the listing must not hide the out-of-scope QUEUE_TOKEN: {msg}"
+            available.iter().any(|name| name == "QUEUE_TOKEN"),
+            "the listing must not hide the out-of-scope QUEUE_TOKEN: {available:?}"
         );
     }
 
@@ -10231,7 +10415,7 @@ secrets = ["DATABASE_URL", "SENTRY_DSN"]
         assert!(
             matches!(
                 spec.set_text("UNDEFINED", "v"),
-                Err(SecretSpecError::SecretNotFound(_))
+                Err(SecretSpecError::SecretNotDefined { .. })
             ),
             "the undefined scope must not mask the real error"
         );
@@ -10374,6 +10558,42 @@ secrets = ["DATABASE_URL"]
         assert!(
             sprompt.is_empty(),
             "a scope must not offer hidden dependencies for prompting: {sprompt:?}"
+        );
+    }
+
+    #[test]
+    fn prompting_fetched_identity_descends_to_missing_password() {
+        let temp = TempDir::new().unwrap();
+        let env_path = temp.path().join(".env");
+        // The bytes need not form a PFX yet: resolution parks a fetched typed
+        // value until its credential resolves, so it must not inspect or offer
+        // to replace the existing archive in this pass.
+        fs::write(&env_path, "TLS_IDENTITY=Zm9v\n").unwrap();
+        let manifest = r#"
+[project]
+name = "typed-prompt"
+revision = "1.0"
+
+[profiles.default]
+PFX_PASSWORD = { description = "PFX password" }
+TLS_IDENTITY = { description = "identity", type = "x509_identity", credentials = { password = "PFX_PASSWORD" } }
+"#;
+        let config = config(manifest);
+        config.validate().unwrap();
+        let spec = Secrets::new(
+            config,
+            None,
+            Some(format!("dotenv://{}", env_path.display())),
+            None,
+        );
+        let errors = match spec.validate().unwrap() {
+            Ok(_) => panic!("the missing password must keep the identity unresolved"),
+            Err(errors) => errors,
+        };
+
+        assert_eq!(
+            spec.scoped_promptable_missing(&errors, "default").unwrap(),
+            vec!["PFX_PASSWORD".to_string()]
         );
     }
 

@@ -61,7 +61,7 @@ SecretSpec fixes this by separating secret **declaration** from secret **storage
   - [Kubernetes](https://secretspec.dev/providers/kubernetes) (0.20+)
 - **[Type-Safe Rust SDK](https://secretspec.dev/sdk/rust/)**: Generate strongly-typed structs from your `secretspec.toml` for compile-time safety
 - **[Profile Support](https://secretspec.dev/concepts/profiles/)**: Override secret requirements and defaults per profile (development, production, etc.)
-- **[Secret Generation](https://secretspec.dev/concepts/generation/)**: Auto-generate passwords, tokens, UUIDs, and more when secrets are missing — including pure-Rust OpenPGP and OpenSSH private keys in 0.21+
+- **[Secret Generation](https://secretspec.dev/concepts/generation/)**: Auto-generate passwords, tokens, UUIDs, and more when secrets are missing, including OpenPGP and OpenSSH private keys (0.21+), plus passphrases, BIP-39 mnemonics, WireGuard, JWK, age credentials, and self-signed X.509 identities with key and certificate conversions (0.22+)
 - **Run prompts (0.19+)**: Set `prompt = true` to request a hidden missing value; writable providers save it, while `null` keeps it invocation-only
 - **Composed Secrets (0.16+)**: Derive read-only values such as DSNs from declared secrets with strict, order-independent `${UPPERCASE_NAME}` references
 - **[Configuration Inheritance](https://secretspec.dev/concepts/inheritance/)**: Extend and override shared configurations using the `extends` feature
@@ -148,7 +148,38 @@ curl -sSL https://install.secretspec.dev | sh
 SecretSpec 0.20+ provides static musl CLI binaries for x64 and arm64 Linux, so
 the installer works directly on Alpine without a glibc compatibility layer.
 
+To install a specific release, put its version in the URL with a leading `v`:
+
+```shell-session
+curl -fsSL https://install.secretspec.dev/v0.21.1 | sh
+```
+
+The URL redirects to that release's installer. You can also fetch it directly
+from GitHub:
+
+```shell-session
+curl -fsSL https://github.com/cachix/secretspec/releases/download/v0.21.1/secretspec-installer.sh | sh
+```
+
+Running `secretspec-update` still updates to the latest release.
+
 See the [installation guide](https://secretspec.dev/quick-start#installation) for more options including Nix and Devenv.
+
+### Docker (0.22+)
+
+Copy the static Linux binary from the minimal GHCR image into your own image:
+
+```dockerfile
+FROM ghcr.io/cachix/secretspec:0.22.0 AS secretspec-bin
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates
+COPY --from=secretspec-bin /secretspec /usr/local/bin/secretspec
+```
+
+Images are published for stable releases starting with 0.22.0, with version tags
+without a leading `v`. They support `linux/amd64` and `linux/arm64` and contain
+only `/secretspec`. Install any external provider tools in your application image.
+See the [Docker installation guide](https://secretspec.dev/quick-start#installation).
 
 ## Configuration
 
@@ -321,6 +352,7 @@ out-of-process client and provider communication in 0.21+.
 - [C# (0.16+)](https://secretspec.dev/sdk/csharp) (P/Invoke with native assets in the NuGet package)
 - [Swift (0.18+)](https://secretspec.dev/sdk/swift) (SwiftPM XCFramework for macOS Intel and Apple silicon)
 - [JVM languages (0.20+)](https://secretspec.dev/sdk/jvm) (via JNA with native assets in the JAR)
+- [Elixir (0.22+)](https://secretspec.dev/sdk/elixir) (pure Elixir IPC client)
 
 ```python
 from secretspec import SecretSpec

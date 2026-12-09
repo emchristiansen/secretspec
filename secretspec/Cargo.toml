@@ -27,6 +27,7 @@ path = "src/bin/git-credential-secretspec.rs"
 required-features = ["cli"]
 
 [dependencies]
+file-lease = "0.2.1"
 clap.workspace = true
 clap_complete = { workspace = true, optional = true }
 clap_complete_nushell = { workspace = true, optional = true }
@@ -68,6 +69,7 @@ azure_security_keyvault_secrets = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "sync", "time"] }
 secretspec-ipc.workspace = true
 async-trait.workspace = true
+futures-util.workspace = true
 reqwest = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 rand.workspace = true
@@ -77,6 +79,11 @@ pgp.workspace = true
 smallvec.workspace = true
 uuid.workspace = true
 data-encoding.workspace = true
+bip39.workspace = true
+bech32.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+x25519-dalek.workspace = true
 sha2.workspace = true
 ssh-key.workspace = true
 detect-coding-agent.workspace = true
@@ -84,6 +91,12 @@ age = { workspace = true, optional = true }
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
 json-patch = { workspace = true, optional = true }
+aws-lc-rs.workspace = true
+rcgen.workspace = true
+x509-parser.workspace = true
+p12-keystore.workspace = true
+pem.workspace = true
+time.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -139,3 +152,4 @@ secretspec-ipc = { workspace = true, features = ["blocking"] }
 # Validates serialized resolution reports against the committed JSON Schema.
 jsonschema = { version = "0.48.5", default-features = false }
 proptest.workspace = true
+syn = { workspace = true, features = ["full"] }

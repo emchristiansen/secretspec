@@ -57,6 +57,7 @@ pub(crate) mod ini_field;
 pub(crate) mod json_field;
 mod native;
 mod plan;
+mod prompt;
 mod report;
 mod resolve;
 mod revision;
@@ -66,12 +67,14 @@ mod secrets;
 mod serve;
 mod spec;
 mod spec_edit;
+pub(crate) mod typed;
 mod validation;
 /// Windows ACL helpers. Public only so the IPC conformance harness can build a
 /// directory the endpoint trust checks accept; not part of the stable API.
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_security;
+mod x509_identity;
 
 pub(crate) mod provider;
 
@@ -112,8 +115,9 @@ pub mod __private {
 
 // Public API exports
 pub use config::{
-    Config, CredentialSource, ExtractFormat, NativeAddress, NativeAddressTemplate, ProviderAlias,
-    ProviderCache, RequireReason, SecretEncoding, SecretExtract,
+    Config, CredentialBinding, CredentialSource, ExtractFormat, NativeAddress,
+    NativeAddressTemplate, ProviderAlias, ProviderCache, RequireReason, SecretEncoding,
+    SecretExtract,
 };
 pub use error::{Result, SecretSpecError};
 pub use native::{
@@ -127,11 +131,13 @@ pub use provider::external::{
     ProviderDiscovery, ProviderEndpoint, RegistrationScope, set_provider_discovery,
 };
 pub use provider::{
-    Address, DiscoveryContext, ProducedValuePersistence, Provider, ProviderInfo, ProviderValue,
-    providers,
+    Address, AsyncProvider, AsyncProviderAdapter, DiscoveryContext, ProducedValuePersistence,
+    Provider, ProviderBase, ProviderCredentials, ProviderInfo, ProviderValue, RetryOperation,
+    RetryOwnership, SyncProviderAdapter, providers,
 };
 pub use report::{
-    RESOLUTION_REPORT_SCHEMA_VERSION, ResolutionReport, ResolutionStatus, SecretResolution,
+    Derivation, RESOLUTION_REPORT_SCHEMA_VERSION, ResolutionReport, ResolutionStatus,
+    SecretResolution,
 };
 pub use resolve::{
     NamedResolution, RESOLVE_SCHEMA_VERSION, ResolveResponse, ResolvedSecret, ResolvedSource,
@@ -141,10 +147,18 @@ pub use secrets::ExportFormat;
 pub use secrets::Secrets;
 pub use secretspec_ipc::Revision;
 pub use spec::{
-    Generation, OpenPgpAlgorithm, OpenPgpCapability, PasswordCharset, Profile, Secret, Spec,
-    SpecBuilder, SshKeyAlgorithm,
+    Generation, JwkKeyAlgorithm, MnemonicAlgorithm, MnemonicLanguage, OpenPgpAlgorithm,
+    OpenPgpCapability, PasswordCharset, Profile, Secret, Spec, SpecBuilder, SshKeyAlgorithm,
+    X509Usage,
 };
+pub use typed::Format;
 pub use validation::{ConstraintKind, ConstraintViolation, ValidatedSecrets, ValidationErrors};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_tests;
+
+/// Process-owned file delivery (0.22+).
+pub mod file_lease;
+pub use file_lease::{FileLease, FileStorageMode};

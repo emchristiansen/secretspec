@@ -69,14 +69,6 @@ impl RetryPolicy {
                 .min(Duration::from_secs(10)),
         )
     }
-    #[cfg(any(
-        feature = "aac",
-        feature = "cloudflare",
-        feature = "doppler",
-        feature = "infisical",
-        feature = "scaleway",
-        feature = "setec"
-    ))]
     pub(crate) async fn run_async<T, F, Fut>(self, provider: &str, mut call: F) -> Result<T>
     where
         F: FnMut() -> Fut,
@@ -397,6 +389,10 @@ impl Provider for RetryingProvider {
 
     fn supports_delete(&self) -> bool {
         self.inner.supports_delete()
+    }
+
+    fn deletion_unsupported(&self) -> SecretSpecError {
+        self.inner.deletion_unsupported()
     }
 
     fn check_deletable(&self, addr: Address<'_>) -> Result<()> {
