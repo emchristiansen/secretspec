@@ -122,6 +122,8 @@ SecretSpec 0.22 improves cleanup for secret files. The release also includes pro
 
 ### Fixed
 
+- EJSON reads copy ciphertext snapshots with buffered I/O to avoid filesystem-specific copy delays on ZFS.
+
 - On Windows, file secrets work when the system temporary directory has shared
   permissions. SecretSpec creates its secret-file directory with private access.
 
