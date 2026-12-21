@@ -5,13 +5,14 @@ When commiting changes related to Rust, make sure to update /CHANGELOG.md with o
 The documentation site is published from `main`, which may be ahead of the
 latest SecretSpec release. Any unreleased provider, CLI command, configuration
 field, or syntax must be labeled with its target version at each point of use.
-Do not rely on an `Unreleased` changelog entry or a notice on one concept page:
-users often land directly on provider and reference pages.
+Keep sidebar labels free of version badges and version numbers. Readers often
+land directly on provider and reference pages, so place compatibility notices
+where the feature is documented.
 
 For an upcoming provider or feature:
 
 - Add what version the provider was added in (to be released version)
-- Mark entries in provider lists, tables, sidebars, selector examples, landing
+- Mark entries in provider lists, tables, selector examples, landing
   pages, README files, and generated documentation summaries with the minimum
   version, for example `(0.15+)`.
 
@@ -74,10 +75,10 @@ Providers support URI-based configuration (e.g., `keyring://`, `onepassword://va
 
 When adding a new provider, update **every** location below — provider names appear in several listings that drift out of sync if any are missed:
 
-1. `docs/src/content/docs/providers/<provider>.md` - Create the provider's doc page and add a version compatibility notice if it is unreleased. Use `.mdx` instead when the provider accepts provider credentials, import the shared `ProviderCredentials` component, and add its catalog entry as described below.
-2. `docs/astro.config.ts` - Add to sidebar navigation under "Providers" **and** to the providers sentence in the `starlightLlmsTxt` description block
+1. `docs/src/content/docs/providers/<provider>.mdx` - Create the provider's doc page and add a version compatibility notice if it is unreleased. Put page-level notices at the very top, after imports, and section-level notices immediately below the section heading. New features use the bodyless `<VersionCompatibility version="0.20" />`, which renders “New in version 0.20”. Changes to existing behavior use `<VersionCompatibility version="0.20" kind="changed">...</VersionCompatibility>`, which renders “Changed in version 0.20” and requires a clarifying body. When the provider accepts provider credentials, also import the shared `ProviderCredentials` component and add its catalog entry as described below.
+2. `docs/astro.config.ts` - Add to sidebar navigation under "Providers" **and** to the providers sentence in the `starlightLlmActions` description block
 3. `docs/src/content/docs/concepts/providers.mdx` - Add a row to the "Available Providers" table
-4. `docs/src/content/docs/reference/providers.md` - Add a provider section **and** a row in the "Security Considerations" table
+4. `docs/src/content/docs/reference/providers.mdx` - Add a provider section **and** a row in the "Security Considerations" table
 5. `docs/src/pages/index.astro` - Add to the `providerMetadata` array (top of file) **and** to the `secretspec config init` mini-terminal in the hero
 6. `docs/src/content/docs/quick-start.mdx` - Update the `secretspec config init` example output to include the new provider
 7. `README.md` (symlink to `secretspec/README.md`) - Add to the "Providers" bullet list **and** to the `secretspec config init` example output
@@ -97,10 +98,8 @@ non-empty Rust `credential_names` registration:
    the catalog with Rust registrations, validates environment-source backlinks,
    and requires every credential-aware provider page to use the shared table.
 
-If the provider is unreleased, add its target version (for example `(0.15+)`)
-in every listing above. See
-`docs/src/content/docs/development/adding-providers.md` for the full release
-visibility checklist.
+See the [release visibility checklist](docs/src/content/docs/development/adding-providers.mdx#documentation-and-release-visibility)
+for how to label unreleased providers.
 
 ## Configuration System
 
@@ -175,7 +174,7 @@ Projects can extend other configurations via `extends = ["../shared/common"]`. T
 ## Testing
 
 - Unit tests are located alongside the code
-- Integration tests in `secretspec-derive/tests/` and `tests/integration/`
+- Integration tests in `secretspec/tests/` (CLI binaries) and `secretspec-derive/tests/`
 - UI tests using `trybuild` for macro error testing
 - Run specific test: `cargo test test_name`
 - Test CI runs on Ubuntu and macOS using devenv
@@ -222,8 +221,8 @@ The docs site is an Astro Starlight site deployed to https://secretspec.dev/.
 ### What to update
 
 - **New doc page**: Create the `.md` file and add it to the sidebar in `docs/astro.config.ts`
-- **New CLI command**: Update `docs/src/content/docs/reference/cli.md`
-- **New config option**: Update `docs/src/content/docs/reference/configuration.md`
+- **New CLI command**: Update `docs/src/content/docs/reference/cli.mdx`
+- **New config option**: Update `docs/src/content/docs/reference/configuration.mdx`
 - **New provider**: See [Adding Provider Documentation](#adding-provider-documentation) above
 - **New concept**: Create `docs/src/content/docs/concepts/<name>.md` and add to sidebar
 
