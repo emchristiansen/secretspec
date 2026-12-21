@@ -24,6 +24,7 @@
 //! processes. Operators who need strong guarantees should give each concurrent
 //! context its own `[audit] path`.
 
+use crate::CallerContext;
 use crate::config::AuditConfig;
 use crate::secrets::{detect_agent_id, running_as_agent};
 use colored::Colorize;
@@ -141,7 +142,22 @@ pub(crate) struct AuditContext<'a> {
     pub reference: Option<String>,
     pub outcome: AuditOutcome,
     pub error_kind: Option<&'a str>,
+    pub interaction: Option<&'a secretspec_ipc::InteractionReference>,
     pub reason: Option<&'a str>,
+    pub caller: Option<&'a CallerContext>,
+    /// Structured caller context supplied by resolver-mode clients (0.21+).
+    /// It is audit attribution only, never identity or authorization input.
+    pub purpose: Option<AuditPurpose<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct AuditPurpose<'a> {
+    pub consumer: &'a str,
+    pub operation: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<&'a str>,
 }
 
 /// One serialized audit record (one JSON Lines entry).
@@ -180,8 +196,18 @@ struct AuditEvent<'a> {
     outcome: AuditOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_kind: Option<&'a str>,
+    /// Opaque provider interaction correlation, never authorization material
+    /// (SecretSpec 0.21+).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction: Option<&'a secretspec_ipc::InteractionReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
+    /// Caller-asserted software integration metadata (SecretSpec 0.20+).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller: Option<&'a CallerContext>,
+    /// Resolver caller context (SecretSpec 0.21+).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purpose: Option<AuditPurpose<'a>>,
     actor: &'a Actor,
     /// secretspec version that produced the event.
     version: &'static str,
@@ -407,7 +433,10 @@ impl AuditLogger {
             reference: ctx.reference.as_deref(),
             outcome: ctx.outcome,
             error_kind: ctx.error_kind,
+            interaction: ctx.interaction,
             reason: ctx.reason,
+            caller: ctx.caller,
+            purpose: ctx.purpose,
             actor: &self.actor,
             version: env!("CARGO_PKG_VERSION"),
         };
@@ -657,7 +686,20 @@ mod tests {
                 reference: None,
                 outcome: AuditOutcome::Found,
                 error_kind: None,
+                interaction: None,
                 reason: Some("deploy web frontend"),
+                caller: Some(
+                    &CallerContext::new("git")
+                        .with_version("2.51.0")
+                        .with_operation("credential_get")
+                        .with_resource("github.com"),
+                ),
+                purpose: Some(AuditPurpose {
+                    consumer: "python-sdk",
+                    operation: "resolve",
+                    host: None,
+                    path: Some("/service"),
+                }),
             },
         );
 
@@ -672,6 +714,13 @@ mod tests {
         assert_eq!(event["profile"], "production");
         assert_eq!(event["key"], "DATABASE_URL");
         assert_eq!(event["reason"], "deploy web frontend");
+        assert_eq!(event["caller"]["name"], "git");
+        assert_eq!(event["caller"]["version"], "2.51.0");
+        assert_eq!(event["caller"]["operation"], "credential_get");
+        assert_eq!(event["caller"]["resource"], "github.com");
+        assert_eq!(event["purpose"]["consumer"], "python-sdk");
+        assert_eq!(event["purpose"]["operation"], "resolve");
+        assert_eq!(event["purpose"]["path"], "/service");
         assert_eq!(event["session_id"], "test-session");
         assert_eq!(event["seq"], 0);
         // Provider credentials (the `:password`) are redacted; the username,
@@ -679,6 +728,44 @@ mod tests {
         assert_eq!(event["provider"], "vault://user@host/kv");
         // The secret value never appears anywhere in the record.
         assert!(!lines[0].contains("s3cr3t"));
+    }
+
+    #[test]
+    fn records_opaque_provider_interaction_correlation() {
+        let sink = CollectSink::default();
+        let logger = AuditLogger::for_test(Box::new(sink.clone()));
+        let interaction = secretspec_ipc::InteractionReference::authorization(
+            "apr_7K3M",
+            Some(1_786_766_405_000),
+        );
+        logger.record(
+            AuditAction::Get,
+            AuditContext {
+                project: "demo",
+                profile: "production",
+                scope: None,
+                key: Some("DATABASE_URL"),
+                keys: &[],
+                command: None,
+                provider_uri: Some("factorseal://default".to_owned()),
+                reference: None,
+                outcome: AuditOutcome::Error,
+                error_kind: Some("interaction_required"),
+                interaction: Some(&interaction),
+                reason: Some("deploy"),
+                caller: None,
+                purpose: None,
+            },
+        );
+
+        let lines = sink.lines.lock().unwrap();
+        let event: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(event["interaction"]["kind"], "authorization");
+        assert_eq!(event["interaction"]["id"], "apr_7K3M");
+        assert_eq!(
+            event["interaction"]["expires_at_unix_ms"],
+            1_786_766_405_000_u64
+        );
     }
 
     #[test]
@@ -700,7 +787,10 @@ mod tests {
                 reference: None,
                 outcome: AuditOutcome::Found,
                 error_kind: None,
+                interaction: None,
                 reason: None,
+                caller: None,
+                purpose: None,
             },
         );
 
@@ -733,7 +823,10 @@ mod tests {
                     reference: None,
                     outcome: AuditOutcome::Written,
                     error_kind: None,
+                    interaction: None,
                     reason: None,
+                    caller: None,
+                    purpose: None,
                 },
             );
         }
@@ -749,29 +842,24 @@ mod tests {
         assert_eq!(seqs, vec![0, 1, 2]);
     }
 
-    /// A log file that cannot be opened (here: an unwritable parent directory)
-    /// must make `JsonlSink::new` fail, so `from_config` warns and disables
-    /// auditing — rather than returning a sink whose writes silently no-op.
-    #[cfg(unix)]
+    /// A log file that cannot be opened (here: the path already exists as a
+    /// directory) must make `JsonlSink::new` fail, so `from_config` warns and
+    /// disables auditing — rather than returning a sink whose writes silently
+    /// no-op. Using a directory at the log path is root-proof: an unwritable
+    /// parent directory is bypassed by root (`CAP_DAC_OVERRIDE`), which causes
+    /// the test to fail in CI containers that run as root.
     #[test]
     fn jsonlsink_errors_when_log_file_cannot_be_opened() {
-        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        // The "log file" is a directory, so opening it for append fails for
+        // every user, root included (EISDIR on Unix, access denied on Windows).
+        std::fs::create_dir(&log_path).unwrap();
 
-        let base = std::env::temp_dir().join(format!("ss_audit_ro_{}", std::process::id()));
-        let ro_dir = base.join("ro");
-        std::fs::create_dir_all(&ro_dir).unwrap();
-        // Read+execute only: creating the log file inside must fail.
-        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-
-        let result = JsonlSink::new(ro_dir.join("audit.log"), 1_048_576);
-        let is_err = result.is_err();
-
-        // Restore permissions so cleanup can remove the directory.
-        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
+        let result = JsonlSink::new(log_path, 1_048_576);
 
         assert!(
-            is_err,
+            result.is_err(),
             "JsonlSink::new must fail when the log file cannot be opened"
         );
     }
@@ -891,7 +979,10 @@ mod tests {
                 reference: None,
                 outcome: AuditOutcome::Found,
                 error_kind: None,
+                interaction: None,
                 reason: None,
+                caller: None,
+                purpose: None,
             },
         );
 

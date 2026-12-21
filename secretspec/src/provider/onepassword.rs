@@ -1,6 +1,6 @@
+use crate::SecretBytes;
 use crate::provider::{Address, Provider, ProviderCredentials, ProviderUrl, credential_or_env};
 use crate::{Result, SecretSpecError};
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Command;
@@ -11,6 +11,11 @@ use std::process::Command;
 /// and contains an array of fields that hold the actual secret data.
 #[derive(Debug, Deserialize)]
 struct OnePasswordItem {
+    /// Stable item identifier returned by batched `op item get` calls.
+    ///
+    /// Single-item reads only need the fields, so this remains optional for
+    /// compatibility with older CLI output and focused parser fixtures.
+    id: Option<String>,
     /// Collection of fields within the OnePassword item.
     /// Each field represents a piece of data stored in the item.
     fields: Vec<OnePasswordField>,
@@ -34,6 +39,15 @@ struct OnePasswordField {
     /// The actual value stored in the field.
     /// May be None for certain field types.
     value: Option<String>,
+    /// The section the field lives under, when it has one.
+    section: Option<OnePasswordSection>,
+}
+
+/// The section a field belongs to, as reported by `op item get --format json`.
+#[derive(Debug, Deserialize)]
+struct OnePasswordSection {
+    id: Option<String>,
+    label: Option<String>,
 }
 
 /// Template for creating new OnePassword items via the CLI.
@@ -63,7 +77,7 @@ struct OnePasswordItemTemplate {
 struct OnePasswordFieldTemplate {
     /// Human-readable label for the field (e.g., "project", "key", "value").
     label: String,
-    /// The type of field. Always "STRING" for secretspec fields.
+    /// The field type, "STRING" for metadata or "CONCEALED" for the secret.
     #[serde(rename = "type")]
     field_type: String,
     /// The actual value to store in the field.
@@ -82,6 +96,38 @@ pub struct SecretReference {
     pub section: Option<String>,
     /// The field label or ID to read and write.
     pub field: String,
+}
+
+/// Whether `name` can be written verbatim in an `op://` secret reference.
+///
+/// 1Password only allows alphanumerics, `-`, `_`, `.` and whitespace in the
+/// vault, item, section and field segments; anything else (a `:` in a vault,
+/// a `/` in an item title, ...) cannot be expressed and must be resolved by
+/// looking the item up through `op item get` instead.
+fn is_op_uri_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Whether every segment of a field reference can be expressed as `op://`.
+fn reference_is_op_uri_safe(vault: &str, reference: &SecretReference) -> bool {
+    is_op_uri_safe(vault)
+        && is_op_uri_safe(&reference.item)
+        && is_op_uri_safe(&reference.field)
+        && reference.section.as_deref().is_none_or(is_op_uri_safe)
+}
+
+/// A field reference queued for `op inject`, carrying the vault and item
+/// strings the render site already resolved. The URI is built from these
+/// same strings and is never re-parsed to recover them: item titles may
+/// contain `/`, which would make splitting the URI ambiguous.
+#[derive(Debug, Clone)]
+struct BatchRef {
+    uri: String,
+    vault: String,
+    item: String,
 }
 
 /// Collision-resistant framing around each `op inject` expression.
@@ -447,14 +493,18 @@ impl OnePasswordProvider {
     /// (`onepassword+token://`), else an explicitly supplied credential, then
     /// the conventional environment variable. When all are absent, `op` falls
     /// back to its own authentication (desktop app or manual signin) exactly as before.
-    fn effective_service_account_token(&self) -> Option<String> {
-        self.config.service_account_token.clone().or_else(|| {
-            credential_or_env(
-                &self.credentials,
-                SERVICE_ACCOUNT_TOKEN,
-                OP_SERVICE_ACCOUNT_TOKEN_ENV,
-            )
-        })
+    fn effective_service_account_token(&self) -> Option<SecretBytes> {
+        self.config
+            .service_account_token
+            .clone()
+            .map(SecretBytes::from)
+            .or_else(|| {
+                credential_or_env(
+                    &self.credentials,
+                    SERVICE_ACCOUNT_TOKEN,
+                    OP_SERVICE_ACCOUNT_TOKEN_ENV,
+                )
+            })
     }
 
     /// Executes a OnePassword CLI command with proper error handling.
@@ -491,7 +541,10 @@ impl OnePasswordProvider {
         // Set service account token if provided. Passing an environment-supplied
         // token explicitly is equivalent to `op` inheriting it.
         if let Some(token) = self.effective_service_account_token() {
-            cmd.env(OP_SERVICE_ACCOUNT_TOKEN_ENV, token);
+            cmd.env(
+                OP_SERVICE_ACCOUNT_TOKEN_ENV,
+                super::credential_env_value(&token)?,
+            );
         }
 
         // Add account if specified
@@ -638,13 +691,103 @@ impl OnePasswordProvider {
         &self,
         vault: &str,
         reference: &SecretReference,
-    ) -> Result<Option<SecretString>> {
-        self.read_reference_uri(&Self::reference_uri(vault, reference))
+    ) -> Result<Option<SecretBytes>> {
+        if reference_is_op_uri_safe(vault, reference) {
+            self.read_reference_uri(&Self::reference_uri(vault, reference))
+        } else {
+            self.read_field_via_item(vault, reference)
+        }
     }
 
-    fn read_reference_uri(&self, reference_uri: &str) -> Result<Option<SecretString>> {
+    /// Reads a field through `op item get` for references whose vault, item,
+    /// section or field contains characters `op://` cannot express.
+    ///
+    /// Names travel as separate process arguments, so nothing needs escaping.
+    /// The field is matched in the item's JSON by label or id (labels
+    /// case-insensitively, like `op read`). Without a section, fields outside
+    /// any section win over same-named fields inside one. Returns `Ok(None)`
+    /// when the item or field does not exist.
+    fn read_field_via_item(
+        &self,
+        vault: &str,
+        reference: &SecretReference,
+    ) -> Result<Option<SecretBytes>> {
+        let args = [
+            "item",
+            "get",
+            reference.item.as_str(),
+            "--vault",
+            vault,
+            "--format",
+            "json",
+        ];
+        let output = match self.execute_op_command(&args, None) {
+            Ok(output) => output,
+            Err(SecretSpecError::ProviderOperationFailed(msg)) if msg.contains("isn't an item") => {
+                return Ok(None);
+            }
+            Err(SecretSpecError::ProviderOperationFailed(msg))
+                if msg.contains("More than one item") =>
+            {
+                let Some(item_id) = self.find_item_id(&reference.item, vault)? else {
+                    return Ok(None);
+                };
+                self.execute_op_command(
+                    &[
+                        "item", "get", &item_id, "--vault", vault, "--format", "json",
+                    ],
+                    None,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        let item: OnePasswordItem = serde_json::from_str(&output)?;
+        Ok(Self::extract_field(
+            &item,
+            reference.section.as_deref(),
+            &reference.field,
+        ))
+    }
+
+    fn extract_field(
+        item: &OnePasswordItem,
+        section: Option<&str>,
+        field: &str,
+    ) -> Option<SecretBytes> {
+        let name_matches = |f: &OnePasswordField| {
+            f.id == field
+                || f.label
+                    .as_deref()
+                    .is_some_and(|label| label.eq_ignore_ascii_case(field))
+        };
+        let in_section = |f: &OnePasswordField, wanted: &str| {
+            f.section.as_ref().is_some_and(|s| {
+                s.id.as_deref() == Some(wanted)
+                    || s.label
+                        .as_deref()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(wanted))
+            })
+        };
+        let mut matches = item.fields.iter().filter(|f| name_matches(f));
+        let found = match section {
+            Some(wanted) => matches.find(|f| in_section(f, wanted)),
+            None => {
+                let all: Vec<_> = matches.collect();
+                all.iter()
+                    .find(|f| f.section.is_none())
+                    .or_else(|| all.first())
+                    .copied()
+            }
+        }?;
+        found
+            .value
+            .as_ref()
+            .map(|v| SecretBytes::from_utf8(v.clone()))
+    }
+
+    fn read_reference_uri(&self, reference_uri: &str) -> Result<Option<SecretBytes>> {
         match self.execute_op_command(&["read", "--no-newline", reference_uri], None) {
-            Ok(output) => Ok(Some(SecretString::new(output.into()))),
+            Ok(output) => Ok(Some(SecretBytes::from_utf8(output))),
             Err(SecretSpecError::ProviderOperationFailed(msg))
                 if msg.contains("isn't an item") || msg.contains("doesn't have a field") =>
             {
@@ -656,65 +799,262 @@ impl OnePasswordProvider {
 
     /// Resolves unique field references with one textual `op inject` batch.
     ///
-    /// A failed inject is retried with bounded concurrent reads because `op
-    /// inject` fails the entire template when any field is missing. Individual
-    /// reads retain the provider's missing-value and detailed error semantics.
-    /// A rate-limited inject ([`is_rate_limit_error`]) is returned as is
-    /// instead: every read would fail the same way and spend another request.
-    fn read_reference_uris(&self, reference_uris: &[String]) -> Result<Vec<Option<SecretString>>> {
-        if reference_uris.is_empty() {
+    /// A failed inject is classified first: an auth or rate-limit error surfaces
+    /// immediately ([`inject_error_is_recoverable`]), since retrying would
+    /// only repeat the same failure. Any other failure is treated as
+    /// recoverable and handed to [`Self::recover_reference_uris`], which
+    /// identifies refs whose items are actually missing, retries the batch
+    /// once without them, and falls back to bounded concurrent reads for
+    /// anything it cannot positively resolve.
+    fn read_reference_uris(&self, refs: &[BatchRef]) -> Result<Vec<Option<SecretBytes>>> {
+        if refs.is_empty() {
             return Ok(Vec::new());
         }
-        if reference_uris.len() == 1 {
-            return Ok(vec![self.read_reference_uri(&reference_uris[0])?]);
+        if refs.len() == 1 {
+            return Ok(vec![self.read_reference_uri(&refs[0].uri)?]);
         }
 
+        let uris: Vec<String> = refs.iter().map(|r| r.uri.clone()).collect();
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let template = InjectTemplate::new(reference_uris, &nonce);
+        let template = InjectTemplate::new(&uris, &nonce);
         match self.execute_op_command(&["inject"], Some(&template.input)) {
             Ok(output) => template.parse(&output).map(|values| {
                 values
                     .into_iter()
-                    .map(|value| Some(SecretString::new(value.into())))
+                    .map(|value| Some(SecretBytes::from_utf8(value)))
                     .collect()
             }),
-            Err(error) if is_rate_limit_error(&error) => Err(error),
-            Err(_) => super::map_concurrently(
-                reference_uris,
-                super::get_each_concurrency(),
-                |reference_uri| self.read_reference_uri(reference_uri),
-            )
-            .into_iter()
-            .collect(),
+            Err(error) => {
+                if !inject_error_is_recoverable(&error) {
+                    return Err(error);
+                }
+                self.recover_reference_uris(refs)
+            }
         }
     }
 
-    /// Writes a value to the pinned reference via `op item edit` in the given
-    /// vault.
+    /// Identifies refs whose items are absent from their vault (one
+    /// `op item list` per distinct vault), resolves those as missing, and
+    /// retries the inject batch once with the remainder. Every path that
+    /// cannot positively identify-and-retry lands in the per-secret
+    /// fallback, preserving the pre-recovery behavior exactly.
+    fn recover_reference_uris(&self, refs: &[BatchRef]) -> Result<Vec<Option<SecretBytes>>> {
+        let Some(retained_flags) = self.flag_refs_with_existing_items(refs)? else {
+            return self.read_uris_with_fallback(refs);
+        };
+        if retained_flags.iter().all(|&retained| retained) {
+            return self.read_uris_with_fallback(refs);
+        }
+
+        let retained: Vec<&BatchRef> = refs
+            .iter()
+            .zip(&retained_flags)
+            .filter_map(|(r, &keep)| keep.then_some(r))
+            .collect();
+
+        let retained_values = match retained.len() {
+            0 => Vec::new(),
+            1 => vec![self.read_reference_uri(&retained[0].uri)?],
+            _ => {
+                let uris: Vec<String> = retained.iter().map(|r| r.uri.clone()).collect();
+                let nonce = uuid::Uuid::new_v4().simple().to_string();
+                let template = InjectTemplate::new(&uris, &nonce);
+                match self.execute_op_command(&["inject"], Some(&template.input)) {
+                    Ok(output) => template
+                        .parse(&output)?
+                        .into_iter()
+                        .map(|value| Some(SecretBytes::from_utf8(value)))
+                        .collect(),
+                    Err(error) => {
+                        if !inject_error_is_recoverable(&error) {
+                            return Err(error);
+                        }
+                        let retained_refs: Vec<BatchRef> =
+                            retained.iter().map(|r| (*r).clone()).collect();
+                        self.read_uris_with_fallback(&retained_refs)?
+                    }
+                }
+            }
+        };
+
+        let mut retained_iter = retained_values.into_iter();
+        Ok(retained_flags
+            .into_iter()
+            .map(|keep| {
+                if keep {
+                    retained_iter.next().flatten()
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// The pre-existing bounded per-secret fallback, extracted verbatim.
+    fn read_uris_with_fallback(&self, refs: &[BatchRef]) -> Result<Vec<Option<SecretBytes>>> {
+        super::map_concurrently(refs, super::get_each_concurrency(), |r| {
+            self.read_reference_uri(&r.uri)
+        })
+        .into_iter()
+        .collect()
+    }
+
+    /// Returns per-ref "item exists" flags, or `None` when a vault listing
+    /// fails for a recoverable reason (caller then treats every ref as retained
+    /// via full fallback). Global auth and installation errors are preserved.
+    /// A ref is flagged missing ONLY on a successful listing with no match
+    /// by id or case-insensitive title — when in doubt, keep it.
+    ///
+    /// Lists with `--include-archive`: archived items are absent from the
+    /// default listing but still resolvable by `op read`/`inject`, so
+    /// omitting the flag would misclassify their refs as missing.
+    fn flag_refs_with_existing_items(&self, refs: &[BatchRef]) -> Result<Option<Vec<bool>>> {
+        use std::collections::{HashMap, HashSet};
+
+        #[derive(Deserialize)]
+        struct ListItem {
+            id: String,
+            title: String,
+        }
+
+        let vaults: HashSet<&str> = refs.iter().map(|r| r.vault.as_str()).collect();
+        let mut known: HashMap<&str, (HashSet<String>, HashSet<String>)> = HashMap::new();
+        for vault in vaults {
+            let output = match self.execute_op_command(
+                &[
+                    "item",
+                    "list",
+                    "--vault",
+                    vault,
+                    "--include-archive",
+                    "--format",
+                    "json",
+                ],
+                None,
+            ) {
+                Ok(output) => output,
+                Err(error) if inject_error_is_recoverable(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let items: Vec<ListItem> = match serde_json::from_str(&output) {
+                Ok(items) => items,
+                Err(_) => return Ok(None),
+            };
+            let mut ids = HashSet::new();
+            let mut titles = HashSet::new();
+            for entry in items {
+                ids.insert(entry.id);
+                titles.insert(entry.title.trim().to_lowercase());
+            }
+            known.insert(vault, (ids, titles));
+        }
+
+        Ok(Some(
+            refs.iter()
+                .map(|r| {
+                    let (ids, titles) = &known[r.vault.as_str()];
+                    ids.contains(&r.item) || titles.contains(&r.item.trim().to_lowercase())
+                })
+                .collect(),
+        ))
+    }
+
+    /// Writes a value to the pinned reference in the given vault through
+    /// [`Self::edit_item_field`], so the value never appears on `op`'s
+    /// command line.
     ///
     /// The referenced item must already exist: references point at externally
-    /// managed items, so the provider never creates one. `op item edit` adds
-    /// the field to the item if it is missing.
+    /// managed items, so the provider never creates one. A missing field (and
+    /// a missing section) is added to the item.
     fn set_reference(
         &self,
         vault: &str,
         reference: &SecretReference,
-        value: &SecretString,
+        value: &SecretBytes,
     ) -> Result<()> {
-        let assignment = format!(
-            "{}={}",
-            Self::assignment_target(reference),
-            value.expose_secret()
-        );
-        let args = vec![
-            "item",
-            "edit",
-            &reference.item,
-            "--vault",
+        self.edit_item_field(
             vault,
-            &assignment,
-        ];
-        self.execute_op_command(&args, None)?;
+            &reference.item,
+            reference.section.as_deref(),
+            &reference.field,
+            super::require_utf8("onepassword", value)?,
+            false,
+        )
+    }
+
+    /// Sets one field of an existing item by piping the whole edited item
+    /// JSON to `op item edit` on stdin.
+    ///
+    /// `op item edit` also accepts `[section.]field=value` assignment
+    /// arguments, but command arguments are visible to other processes on the
+    /// machine while `op` runs, and 1Password's own help directs sensitive
+    /// values to a template instead. 1Password's documentation does not define
+    /// what a partial template does to fields it leaves out, so this sends the
+    /// whole item, following the documented edit procedure: it reads the
+    /// current item with `op item get --format json`, changes only the target
+    /// field's `value` and, for convention writes, its type (other keys and fields
+    /// round-trip unchanged), and pipes the whole item back. No field
+    /// assignment arguments are passed, since those would override the
+    /// template. The edit addresses the item by the `id` in the fetched JSON,
+    /// so a title shared by several items cannot make the write ambiguous.
+    ///
+    /// Requires `op` 2.23.0 or later, the first release in which `op item
+    /// edit` reads an item piped on stdin; earlier releases ignored piped JSON
+    /// and reported success without changing the value. Use 2.27.0 or later,
+    /// which stopped silently succeeding when piped input is not handled.
+    /// The version is not checked at run time.
+    ///
+    /// Costs: every write performs one extra `op item get`. JSON templates do
+    /// not support passkeys, so, per `op item edit --help`, an item's passkey
+    /// is overwritten by a template edit; do not point writes at an item that
+    /// holds a passkey.
+    ///
+    /// See [`set_item_field_value`] for how `[section.]field` selects a field
+    /// (ids exactly, labels ignoring case as `op` does; without a section,
+    /// top-level fields first, then fields in any section) and what is
+    /// appended when it is missing. An item holding a field in a section its
+    /// `sections` list does not declare is refused before any edit, because
+    /// `op` silently drops such a field from a piped edit; the edited item is
+    /// checked the same way before it is piped. The value is never placed in
+    /// an argument, an environment variable, or an error message, and errors
+    /// never quote the item JSON, which holds the item's other secrets.
+    fn edit_item_field(
+        &self,
+        vault: &str,
+        item: &str,
+        section: Option<&str>,
+        field: &str,
+        value: &str,
+        conceal: bool,
+    ) -> Result<()> {
+        let output = self.execute_op_command(
+            &["item", "get", item, "--vault", vault, "--format", "json"],
+            None,
+        )?;
+        // The parse error is dropped rather than chained: serde's messages
+        // can quote fragments of the input, and this input is the whole item
+        // with every one of its secret values.
+        let mut item_json: serde_json::Value = serde_json::from_str(&output).map_err(|_| {
+            SecretSpecError::ProviderOperationFailed(format!(
+                "1Password CLI returned malformed JSON for item '{item}'"
+            ))
+        })?;
+        let item_id = item_json
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                SecretSpecError::ProviderOperationFailed(format!(
+                    "1Password CLI returned item '{item}' without an id"
+                ))
+            })?
+            .to_string();
+        set_item_field_value(&mut item_json, item, section, field, value, conceal)?;
+        // The edited item must satisfy the same invariant as the fetched one,
+        // whatever path built it.
+        ensure_field_sections_declared(&item_json, item)?;
+        let edited = item_json.to_string();
+        self.execute_op_command(&["item", "edit", &item_id, "--vault", vault], Some(&edited))?;
         Ok(())
     }
 
@@ -758,7 +1098,7 @@ impl OnePasswordProvider {
     ///
     /// If multiple items share the title, falls back to ID-based lookup for
     /// the first match.
-    fn read_item(&self, vault: &str, item_name: &str) -> Result<Option<SecretString>> {
+    fn read_item(&self, vault: &str, item_name: &str) -> Result<Option<SecretBytes>> {
         let args = vec![
             "item", "get", item_name, "--vault", vault, "--format", "json",
         ];
@@ -785,17 +1125,6 @@ impl OnePasswordProvider {
                 }
             }
             Err(e) => Err(e),
-        }
-    }
-
-    /// Builds the `[section.]field` left-hand side of an `op item edit`
-    /// assignment. Periods are structural in `op`'s assignment syntax and get
-    /// backslash-escaped so they stay part of the name.
-    fn assignment_target(reference: &SecretReference) -> String {
-        let escape = |s: &str| s.replace('.', "\\.");
-        match &reference.section {
-            Some(section) => format!("{}.{}", escape(section), escape(&reference.field)),
-            None => escape(&reference.field),
         }
     }
 
@@ -881,10 +1210,10 @@ impl OnePasswordProvider {
         &self,
         project: &str,
         key: &str,
-        value: &SecretString,
+        value: &SecretBytes,
         profile: &str,
-    ) -> OnePasswordItemTemplate {
-        OnePasswordItemTemplate {
+    ) -> Result<OnePasswordItemTemplate> {
+        Ok(OnePasswordItemTemplate {
             title: self.format_item_name(project, key, profile),
             category: "SECURE_NOTE".to_string(),
             fields: vec![
@@ -900,66 +1229,78 @@ impl OnePasswordProvider {
                 },
                 OnePasswordFieldTemplate {
                     label: "value".to_string(),
-                    field_type: "STRING".to_string(),
-                    value: value.expose_secret().to_string(),
+                    field_type: "CONCEALED".to_string(),
+                    value: super::require_utf8("onepassword", value)?.to_string(),
                 },
             ],
             tags: vec!["automated".to_string(), project.to_string()],
-        }
+        })
     }
 
     /// Extracts the secret value from a OnePassword item JSON.
     ///
     /// Looks for a field labeled "value" first, then falls back to
     /// password or concealed fields.
-    fn extract_value_from_item(&self, output: &str) -> Result<Option<SecretString>> {
+    fn extract_value_from_item(&self, output: &str) -> Result<Option<SecretBytes>> {
         let item: OnePasswordItem = serde_json::from_str(output)?;
+        Ok(Self::extract_value(&item))
+    }
 
+    fn extract_value(item: &OnePasswordItem) -> Option<SecretBytes> {
         // Look for the "value" field
         for field in &item.fields {
             if field.label.as_deref() == Some("value") {
-                return Ok(field
+                return field
                     .value
                     .as_ref()
-                    .map(|v| SecretString::new(v.clone().into())));
+                    .map(|v| SecretBytes::from_utf8(v.clone()));
             }
         }
 
         // Fallback: look for password field or first concealed field
         for field in &item.fields {
             if field.field_type == "CONCEALED" || field.id == "password" {
-                return Ok(field
+                return field
                     .value
                     .as_ref()
-                    .map(|v| SecretString::new(v.clone().into())));
+                    .map(|v| SecretBytes::from_utf8(v.clone()));
             }
         }
 
-        Ok(None)
+        None
     }
 }
 
-/// Diagnostic prefixes from `op` reporting that the account's request budget is
-/// exhausted. Matching is case-insensitive, after the `[ERROR]` log prefix and
-/// optional timestamp. Every further request fails the same way until the limit
-/// resets, so a batch failure matching one of these must surface immediately:
-/// per-secret reads would only spend more requests. Observed from `op` with a
-/// rate-limited service account token: `[ERROR] 2026/09/26 17:16:43 Too many
-/// requests. Your client has been rate-limited. Try again in 55 seconds`.
-const RATE_LIMIT_PATTERNS: &[&str] = &["too many requests"];
+/// Diagnostic prefixes from `op` that indicate the CLI cannot serve ANY
+/// request (authentication, session, or rate limits). Matching is
+/// case-insensitive, after the `[ERROR]` log prefix and optional timestamp. A
+/// batch failure matching one of these must surface immediately: retrying or
+/// fanning out per-secret reads would repeat the same failure N times, slowly.
+const NON_RETRYABLE_ERROR_PATTERNS: &[&str] = &[
+    // Verbatim fragments pinned in the Findings Log (Task 1, live `op` 2.35.0 probes).
+    // execute_op_command's canned AUTH_REQUIRED_HELP is matched exactly below;
+    // the pattern also recognizes the equivalent structured `op` diagnostic.
+    "authentication required",
+    "authorization prompt",
+    "too many requests",
+    "error initializing client",
+];
 
-/// Whether `error` carries an `op` diagnostic matching [`RATE_LIMIT_PATTERNS`].
-fn is_rate_limit_error(error: &SecretSpecError) -> bool {
+fn inject_error_is_recoverable(error: &SecretSpecError) -> bool {
     let SecretSpecError::ProviderOperationFailed(message) = error else {
-        return false;
+        return true;
     };
 
-    message.lines().any(|line| {
+    if message == OP_NOT_INSTALLED_HELP || message == AUTH_REQUIRED_HELP {
+        return false;
+    }
+
+    !message.lines().any(|line| {
         let Some(diagnostic) = op_error_diagnostic(line) else {
             return false;
         };
         let diagnostic = diagnostic.to_ascii_lowercase();
-        RATE_LIMIT_PATTERNS
+        NON_RETRYABLE_ERROR_PATTERNS
             .iter()
             .any(|pattern| diagnostic.starts_with(pattern))
     })
@@ -998,6 +1339,274 @@ fn op_error_diagnostic(line: &str) -> Option<&str> {
     }
 }
 
+/// Whether `wanted` names the object with this `id` or `label`. Ids are
+/// compared exactly. Labels are compared case-insensitively, as `op` 2.34.0
+/// was observed to do for field labels: its `casefield=<v>` assignment edited
+/// the field labelled `CaseField` rather than adding a field. Both sides are
+/// lowercased with [`str::to_lowercase`] (Unicode's locale-independent
+/// lowercase mapping, not full case folding).
+fn names(id: Option<&str>, label: Option<&str>, wanted: &str) -> bool {
+    id == Some(wanted) || label.is_some_and(|label| label.to_lowercase() == wanted.to_lowercase())
+}
+
+/// The outcome of looking a name up among an item's fields or sections.
+enum Lookup {
+    Found(usize),
+    Missing,
+    /// This many entries match.
+    Ambiguous(usize),
+}
+
+/// Finds the single entry `matches` accepts.
+fn lookup_unique<T>(entries: &[T], matches: impl Fn(&T) -> bool) -> Lookup {
+    let mut found = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches(entry))
+        .map(|(index, _)| index);
+    match (found.next(), found.count()) {
+        (None, _) => Lookup::Missing,
+        (Some(index), 0) => Lookup::Found(index),
+        (Some(_), others) => Lookup::Ambiguous(others + 1),
+    }
+}
+
+fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_json::Value::as_str)
+}
+
+/// Error for item JSON that lacks the shape `op item get` documents. It never
+/// quotes the JSON: the item carries every one of its secret values.
+fn malformed_item_json(item_name: &str) -> SecretSpecError {
+    SecretSpecError::ProviderOperationFailed(format!(
+        "1Password CLI returned item '{item_name}' in an unexpected JSON shape"
+    ))
+}
+
+/// Takes the array stored under `key` in an item object, inserting an empty
+/// one when the key is absent or null.
+fn json_array_mut<'a>(
+    object: &'a mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    item_name: &str,
+) -> Result<&'a mut Vec<serde_json::Value>> {
+    let entry = object
+        .entry(key)
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if entry.is_null() {
+        *entry = serde_json::Value::Array(Vec::new());
+    }
+    entry
+        .as_array_mut()
+        .ok_or_else(|| malformed_item_json(item_name))
+}
+
+/// Refuses an item that `op item edit` would silently lose a field from.
+///
+/// `op` 2.34.0 accepted a piped edit (exit 0) whose field carried the
+/// section `{"id": "add more"}`, which the item's `sections` array did not
+/// declare, and then did not store that field. Only that section id was
+/// observed; the same loss is assumed for any other undeclared id, and for a
+/// section with no id, since `op` could not attach the field to either. Such
+/// an item cannot be piped back safely, so any field whose `section` object
+/// has an undeclared id, or no id at all, is an error naming the item and
+/// that section id. Whether `op item get` itself ever returns a real item in
+/// this shape (an app-added custom field whose `add more` section is not
+/// declared) is untested; if it does, writes to that item are refused. The error
+/// never names a field value. A `section` that is absent, null, or not an
+/// object is treated as no section, as field selection treats it.
+fn ensure_field_sections_declared(item: &serde_json::Value, item_name: &str) -> Result<()> {
+    use serde_json::Value;
+
+    let declared: Vec<&str> = match item.get("sections") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(sections)) => sections.iter().filter_map(|s| json_str(s, "id")).collect(),
+        Some(_) => return Err(malformed_item_json(item_name)),
+    };
+    let fields = match item.get("fields") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(fields)) => fields,
+        Some(_) => return Err(malformed_item_json(item_name)),
+    };
+    for field in fields {
+        let Some(section) = field.get("section").filter(|s| s.is_object()) else {
+            continue;
+        };
+        let place = match json_str(section, "id") {
+            Some(id) if declared.contains(&id) => continue,
+            Some(id) => format!("section '{id}'"),
+            None => "a section without an id".to_string(),
+        };
+        return Err(SecretSpecError::ProviderOperationFailed(format!(
+            "1Password item '{item_name}' has a field in {place} that its `sections` \
+             list does not declare; 1Password silently drops such a field from a piped \
+             edit, so the write refuses and nothing is edited"
+        )));
+    }
+    Ok(())
+}
+
+/// Sets `[section.]field` to `value` inside an item as `op item get --format
+/// json` returns it, changing nothing else, so the result can be piped back
+/// through `op item edit`.
+///
+/// Before anything changes, the item is refused if any field sits in a
+/// section the item does not declare; see [`ensure_field_sections_declared`].
+///
+/// Selection follows `op`'s `[section.]field` naming. A field matches when
+/// its id equals `field` exactly or its label equals `field` ignoring case,
+/// as [`names`] describes; `op` 2.34.0 matched a field label that differed
+/// only in case. With a `section`, the field must also sit in a section whose
+/// id equals it exactly or whose label equals it ignoring case; the field's
+/// own `section` object is consulted first, then the item's `sections` array
+/// for a label the field omits. Section labels are matched without case for
+/// consistency with field labels; `op`'s own section-label matching was not
+/// observed. Without a `section`, selection runs in two tiers:
+/// first among fields with no `section` object (built-in and top-level
+/// fields), which is what `op`'s `field=value` assignment addresses; then,
+/// only when that tier finds nothing, among fields in any section, so a
+/// sectioned field that the `op read` path reads without a section is written
+/// too. Several matches within the tier that decides, including labels that
+/// differ only in case, are an error rather than a guess, and nothing is
+/// edited.
+///
+/// Convention writes conceal the value even on older items. Native writes
+/// preserve field types and append missing fields as STRING without an id.
+/// A missing section is appended with a fresh id and the given label to
+/// `sections` and the new field refers to it. When the named section is
+/// declared without an id, the write is refused before anything changes: the
+/// new field could name that section only by label, the shape
+/// [`ensure_field_sections_declared`] refuses. An existing native field keeps its
+/// type, id, section, and every other key; only its `value` changes.
+fn set_item_field_value(
+    item: &mut serde_json::Value,
+    item_name: &str,
+    section: Option<&str>,
+    field: &str,
+    value: &str,
+    conceal: bool,
+) -> Result<()> {
+    use serde_json::{Map, Value};
+
+    ensure_field_sections_declared(item, item_name)?;
+    let object = item
+        .as_object_mut()
+        .ok_or_else(|| malformed_item_json(item_name))?;
+
+    // (id, label) of every declared section, for fields whose `section`
+    // object carries only an id.
+    let sections: Vec<(Option<String>, Option<String>)> = match object.get("sections") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(sections)) => sections
+            .iter()
+            .map(|s| {
+                (
+                    json_str(s, "id").map(str::to_string),
+                    json_str(s, "label").map(str::to_string),
+                )
+            })
+            .collect(),
+        Some(_) => return Err(malformed_item_json(item_name)),
+    };
+    let section_names = |entry: &Value| -> (Option<String>, Option<String>) {
+        let id = json_str(entry, "id").map(str::to_string);
+        let label = json_str(entry, "label").map(str::to_string).or_else(|| {
+            sections
+                .iter()
+                .find(|(section_id, _)| section_id.is_some() && *section_id == id)
+                .and_then(|(_, label)| label.clone())
+        });
+        (id, label)
+    };
+    let target = match section {
+        Some(section) => format!("field '{field}' in section '{section}'"),
+        None => format!("field '{field}'"),
+    };
+    let ambiguous = |count: usize, what: &str| {
+        SecretSpecError::ProviderOperationFailed(format!(
+            "1Password item '{item_name}' has {count} {what} matching {target}, \
+             so the write cannot choose one"
+        ))
+    };
+
+    let fields = json_array_mut(object, "fields", item_name)?;
+    let named = |entry: &Value| names(json_str(entry, "id"), json_str(entry, "label"), field);
+    let field_lookup = match section {
+        Some(wanted) => lookup_unique(fields, |entry| {
+            named(entry)
+                && entry.get("section").is_some_and(|field_section| {
+                    let (id, label) = section_names(field_section);
+                    names(id.as_deref(), label.as_deref(), wanted)
+                })
+        }),
+        // Top-level fields first, as `op`'s assignment syntax addresses them;
+        // then any section, as `op read` does.
+        None => match lookup_unique(fields, |entry| {
+            named(entry) && !entry.get("section").is_some_and(Value::is_object)
+        }) {
+            Lookup::Missing => lookup_unique(fields, named),
+            top_level => top_level,
+        },
+    };
+    match field_lookup {
+        Lookup::Found(index) => {
+            let selected = fields[index]
+                .as_object_mut()
+                .ok_or_else(|| malformed_item_json(item_name))?;
+            selected.insert("value".to_string(), Value::String(value.to_string()));
+            if conceal {
+                selected.insert("type".to_string(), Value::String("CONCEALED".to_string()));
+            }
+            return Ok(());
+        }
+        Lookup::Ambiguous(count) => return Err(ambiguous(count, "fields")),
+        Lookup::Missing => {}
+    }
+
+    let mut new_field = Map::new();
+    if let Some(wanted) = section {
+        let (id, label) = match lookup_unique(&sections, |(id, label)| {
+            names(id.as_deref(), label.as_deref(), wanted)
+        }) {
+            Lookup::Found(index) => match &sections[index] {
+                (None, label) => {
+                    let label = label.as_deref().unwrap_or(wanted);
+                    return Err(SecretSpecError::ProviderOperationFailed(format!(
+                        "1Password item '{item_name}' declares section '{label}' without an \
+                         id, so a new field cannot refer to it; 1Password silently drops \
+                         such a field from a piped edit, so the write refuses and nothing \
+                         is edited"
+                    )));
+                }
+                declared => declared.clone(),
+            },
+            Lookup::Ambiguous(count) => return Err(ambiguous(count, "sections")),
+            Lookup::Missing => {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let mut new_section = Map::new();
+                new_section.insert("id".to_string(), Value::String(id.clone()));
+                new_section.insert("label".to_string(), Value::String(wanted.to_string()));
+                json_array_mut(object, "sections", item_name)?.push(Value::Object(new_section));
+                (Some(id), Some(wanted.to_string()))
+            }
+        };
+        let mut section_ref = Map::new();
+        if let Some(id) = id {
+            section_ref.insert("id".to_string(), Value::String(id));
+        }
+        if let Some(label) = label {
+            section_ref.insert("label".to_string(), Value::String(label));
+        }
+        new_field.insert("section".to_string(), Value::Object(section_ref));
+    }
+    let field_type = if conceal { "CONCEALED" } else { "STRING" };
+    new_field.insert("type".to_string(), Value::String(field_type.to_string()));
+    new_field.insert("label".to_string(), Value::String(field.to_string()));
+    new_field.insert("value".to_string(), Value::String(value.to_string()));
+    json_array_mut(object, "fields", item_name)?.push(Value::Object(new_field));
+    Ok(())
+}
+
 impl OnePasswordProvider {
     /// Checks that the user is authenticated with OnePassword.
     /// Called by the preflight guard before any provider operations, which
@@ -1019,7 +1628,7 @@ impl OnePasswordProvider {
     pub(crate) fn check_auth(&self) -> Result<()> {
         if self
             .effective_service_account_token()
-            .is_some_and(|token| !token.is_empty())
+            .is_some_and(|token| !token.expose_secret().is_empty())
         {
             return Ok(());
         }
@@ -1063,7 +1672,7 @@ impl Provider for OnePasswordProvider {
         &["field", "vault", "section"]
     }
 
-    fn entry_coordinates<'a>(
+    fn configured_entry_coordinates<'a>(
         &self,
         addr: Address<'a>,
     ) -> Result<std::borrow::Cow<'a, crate::config::NativeAddress>> {
@@ -1082,7 +1691,7 @@ impl Provider for OnePasswordProvider {
         self.credentials = credentials;
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         Self::PROVIDER_NAME
     }
 
@@ -1095,11 +1704,14 @@ impl Provider for OnePasswordProvider {
         // The token actually in effect, so two instances supplied with
         // different tokens never share a preflight probe. Hashed rather than
         // embedded: the scope key lives in a process-lifetime cache, and a
-        // sourced token is kept as a `SecretString` precisely so its
+        // sourced token is kept as a `SecretBytes` precisely so its
         // plaintext never sits in long-lived memory.
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.effective_service_account_token().hash(&mut hasher);
+        self.effective_service_account_token()
+            .as_ref()
+            .map(SecretBytes::expose_secret)
+            .hash(&mut hasher);
         let token_scope = hasher.finish();
         Some(format!(
             "{:?}",
@@ -1161,7 +1773,7 @@ impl Provider for OnePasswordProvider {
     /// * `Ok(Some(value))` - The secret value if found
     /// * `Ok(None)` - No secret found at the address
     /// * `Err(_)` - Authentication or retrieval error
-    fn get(&self, addr: Address<'_>) -> Result<Option<SecretString>> {
+    fn get(&self, addr: Address<'_>) -> Result<Option<SecretBytes>> {
         let coords = self.operation_coordinates(addr)?;
         let (vault, reference) = self.native_reference(&coords)?;
         match reference {
@@ -1196,14 +1808,14 @@ impl Provider for OnePasswordProvider {
     /// - Authentication required if not signed in
     /// - Item creation/update failures
     /// - Temporary file creation errors
-    fn set(&self, addr: Address<'_>, value: &SecretString) -> Result<()> {
+    fn set(&self, addr: Address<'_>, value: &SecretBytes) -> Result<()> {
         let (project, profile, key) = match addr {
             Address::Native(native) => {
                 let coords = self.entry_coordinates(addr)?;
                 let (vault, reference) = self.native_reference(&coords)?;
                 // Writes through a native address go to the existing item in
-                // place (`op item edit` adds a missing field but never creates
-                // an item): a whole-item address writes its `value` field, the
+                // place (a missing field is added, but an item is never
+                // created): a whole-item address writes its `value` field, the
                 // same field convention reads extract first.
                 let reference = reference.unwrap_or_else(|| SecretReference {
                     item: native.item.clone(),
@@ -1225,21 +1837,18 @@ impl Provider for OnePasswordProvider {
         // a readable value). This prevents creating duplicates when an item exists
         // but has no extractable value field.
         if let Some(item_id) = self.find_item_id(&item_name, &vault)? {
-            // Item exists, update it by ID to avoid "more than one item" ambiguity
-            let field_assignment = format!("value={}", value.expose_secret());
-            let args = vec![
-                "item",
-                "edit",
-                &item_id,
-                "--vault",
+            // Preserve upstream's conversion of legacy text fields to concealed values.
+            self.edit_item_field(
                 &vault,
-                &field_assignment,
-            ];
-
-            self.execute_op_command(&args, None)?;
+                &item_id,
+                None,
+                "value",
+                super::require_utf8("onepassword", value)?,
+                true,
+            )?;
         } else {
             // Item doesn't exist, create it
-            let template = self.create_item_template(project, key, value, profile);
+            let template = self.create_item_template(project, key, value, profile)?;
             let template_json = serde_json::to_string(&template)?;
 
             let args = vec!["item", "create", "--vault", &vault, "-"];
@@ -1253,10 +1862,10 @@ impl Provider for OnePasswordProvider {
     /// Retrieves multiple secrets from OnePassword in a single batch operation.
     ///
     /// Whole-item addresses (every convention secret, and field-less refs)
-    /// are served from one item listing per vault plus parallel `op item get`
-    /// calls for the titles that exist. Multiple field-addressed refs use one
-    /// `op inject` call, with individual reads only as a correctness fallback.
-    fn get_many(&self, requests: &[(&str, Address<'_>)]) -> Result<HashMap<String, SecretString>> {
+    /// are served from one item listing plus one batched `op item get` call per
+    /// vault. Multiple field-addressed refs use one `op inject` call, with
+    /// individual reads only as a correctness fallback.
+    fn get_many(&self, requests: &[(&str, Address<'_>)]) -> Result<HashMap<String, SecretBytes>> {
         if requests.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1266,18 +1875,42 @@ impl Provider for OnePasswordProvider {
         // Field references retain first-seen order while the index deduplicates
         // identical physical addresses and records every request name to fan out.
         let mut field_ref_indices: HashMap<String, usize> = HashMap::new();
-        let mut field_refs: Vec<(String, Vec<String>)> = Vec::new();
+        let mut field_refs: Vec<(BatchRef, Vec<String>)> = Vec::new();
+        // References with names `op://` cannot express are resolved through
+        // `op item get` instead of the inject batch.
+        type LookupKey = (String, String, Option<String>, String);
+        let mut lookup_indices: HashMap<LookupKey, usize> = HashMap::new();
+        let mut lookup_refs: Vec<(String, SecretReference, Vec<String>)> = Vec::new();
         for (name, addr) in requests {
             let coords = self.operation_coordinates(*addr)?;
             let (vault, reference) = self.native_reference(&coords)?;
             match reference {
+                Some(reference) if !reference_is_op_uri_safe(&vault, &reference) => {
+                    let key = (
+                        vault.clone(),
+                        reference.item.clone(),
+                        reference.section.clone(),
+                        reference.field.clone(),
+                    );
+                    if let Some(index) = lookup_indices.get(&key) {
+                        lookup_refs[*index].2.push(name.to_string());
+                    } else {
+                        lookup_indices.insert(key, lookup_refs.len());
+                        lookup_refs.push((vault, reference, vec![name.to_string()]));
+                    }
+                }
                 Some(reference) => {
                     let reference_uri = Self::reference_uri(&vault, &reference);
                     if let Some(index) = field_ref_indices.get(&reference_uri) {
                         field_refs[*index].1.push(name.to_string());
                     } else {
                         field_ref_indices.insert(reference_uri.clone(), field_refs.len());
-                        field_refs.push((reference_uri, vec![name.to_string()]));
+                        let batch_ref = BatchRef {
+                            uri: reference_uri,
+                            vault: vault.clone(),
+                            item: reference.item.clone(),
+                        };
+                        field_refs.push((batch_ref, vec![name.to_string()]));
                     }
                 }
                 None => whole_items
@@ -1292,15 +1925,24 @@ impl Provider for OnePasswordProvider {
             results.extend(self.get_items_batch(&vault, items)?);
         }
 
-        let reference_uris: Vec<String> = field_refs
-            .iter()
-            .map(|(reference_uri, _)| reference_uri.clone())
-            .collect();
-        let values = self.read_reference_uris(&reference_uris)?;
+        let refs: Vec<BatchRef> = field_refs.iter().map(|(r, _)| r.clone()).collect();
+        let values = self.read_reference_uris(&refs)?;
         for ((_, names), value) in field_refs.into_iter().zip(values) {
             if let Some(value) = value {
                 for name in names {
                     results.insert(name, value.clone());
+                }
+            }
+        }
+
+        let values: Vec<Result<Option<SecretBytes>>> =
+            super::map_concurrently(&lookup_refs, super::get_each_concurrency(), |(v, r, _)| {
+                self.read_field_via_item(v, r)
+            });
+        for ((_, _, names), value) in lookup_refs.iter().zip(values) {
+            if let Some(value) = value? {
+                for name in names {
+                    results.insert(name.clone(), value.clone());
                 }
             }
         }
@@ -1311,13 +1953,14 @@ impl Provider for OnePasswordProvider {
 
 impl OnePasswordProvider {
     /// Fetches the given `(request name, item title)` pairs from one vault:
-    /// lists the vault once to resolve titles to ids, then fetches the items
-    /// that exist in parallel threads and extracts their value/password field.
+    /// lists the vault once to resolve titles to ids, then pipes every matching
+    /// id through one `op item get` process and extracts each value/password
+    /// field from the returned JSON stream.
     fn get_items_batch(
         &self,
         vault: &str,
         items: Vec<(String, String)>,
-    ) -> Result<HashMap<String, SecretString>> {
+    ) -> Result<HashMap<String, SecretBytes>> {
         // List all items in the vault once
         let args = vec!["item", "list", "--vault", vault, "--format", "json"];
         let output = self.execute_op_command(&args, None)?;
@@ -1336,30 +1979,88 @@ impl OnePasswordProvider {
             .map(|item| (item.title, item.id))
             .collect();
 
-        // Find which titles exist and need to be fetched
-        let to_fetch: Vec<(String, String)> = items
-            .into_iter()
-            .filter_map(|(name, title)| item_map.get(&title).map(|id| (name, id.clone())))
-            .collect();
+        // Find which titles exist and need to be fetched. Multiple request names
+        // may resolve to one physical item, so fetch each id once and fan its
+        // value back out afterwards.
+        let mut fetch_indices: HashMap<String, usize> = HashMap::new();
+        let mut to_fetch: Vec<(String, Vec<String>)> = Vec::new();
+        for (name, title) in items {
+            let Some(item_id) = item_map.get(&title) else {
+                continue;
+            };
+            if let Some(index) = fetch_indices.get(item_id) {
+                to_fetch[*index].1.push(name);
+            } else {
+                fetch_indices.insert(item_id.clone(), to_fetch.len());
+                to_fetch.push((item_id.clone(), vec![name]));
+            }
+        }
 
-        // Fetch the items concurrently. Each id came from the listing above, so
-        // it is unambiguous: `read_item`'s duplicate-title fallback never fires.
-        let fetched: Vec<(String, Result<Option<SecretString>>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = to_fetch
-                .into_iter()
-                .map(|(name, item_id)| (name, scope.spawn(move || self.read_item(vault, &item_id))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|(name, handle)| (name, handle.join().expect("op item get thread panicked")))
-                .collect()
-        });
+        if to_fetch.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        // Use the CLI's documented structured-input form. Raw newline-separated
+        // IDs are not interpreted consistently across CLI versions, while a
+        // JSON array of objects with an `id` key and an explicit `-` works for
+        // every supported batch size. The CLI emits one JSON document per item.
+        #[derive(Serialize)]
+        struct ItemSpecifier<'a> {
+            id: &'a str,
+        }
+        let input = serde_json::to_string(
+            &to_fetch
+                .iter()
+                .map(|(item_id, _)| ItemSpecifier { id: item_id })
+                .collect::<Vec<_>>(),
+        )?;
+        let output = self.execute_op_command(
+            &["item", "get", "-", "--vault", vault, "--format", "json"],
+            Some(&input),
+        )?;
+
+        let fetched: Vec<OnePasswordItem> =
+            match serde_json::from_str::<Vec<OnePasswordItem>>(&output) {
+                // Accept an array as well as the JSON stream emitted by current
+                // CLI versions so this remains compatible with output changes.
+                Ok(items) => items,
+                Err(_) => serde_json::Deserializer::from_str(&output)
+                    .into_iter::<OnePasswordItem>()
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|error| {
+                        SecretSpecError::ProviderOperationFailed(format!(
+                            "1Password CLI returned invalid batched item JSON: {error}"
+                        ))
+                    })?,
+            };
+
+        let expected_count = to_fetch.len();
+        let mut names_by_id: HashMap<String, Vec<String>> = to_fetch.into_iter().collect();
 
         let mut results = HashMap::new();
-        for (name, result) in fetched {
-            if let Some(value) = result? {
-                results.insert(name, value);
+        for item in fetched {
+            let item_id = item.id.as_deref().ok_or_else(|| {
+                SecretSpecError::ProviderOperationFailed(
+                    "1Password CLI batch response omitted an item ID".to_string(),
+                )
+            })?;
+            let names = names_by_id.remove(item_id).ok_or_else(|| {
+                SecretSpecError::ProviderOperationFailed(
+                    "1Password CLI batch response contained an unexpected item".to_string(),
+                )
+            })?;
+            if let Some(value) = Self::extract_value(&item) {
+                for name in names {
+                    results.insert(name, value.clone());
+                }
             }
+        }
+
+        if !names_by_id.is_empty() {
+            return Err(SecretSpecError::ProviderOperationFailed(format!(
+                "1Password CLI returned {} of {expected_count} requested items",
+                expected_count - names_by_id.len()
+            )));
         }
 
         Ok(results)
@@ -1612,28 +2313,6 @@ mod tests {
     }
 
     #[test]
-    fn assignment_target_escapes_dots() {
-        let reference = SecretReference {
-            item: "db".to_string(),
-            section: Some("api.keys".to_string()),
-            field: "connection.url".to_string(),
-        };
-        assert_eq!(
-            OnePasswordProvider::assignment_target(&reference),
-            "api\\.keys.connection\\.url"
-        );
-
-        let reference = SecretReference {
-            section: None,
-            ..reference
-        };
-        assert_eq!(
-            OnePasswordProvider::assignment_target(&reference),
-            "connection\\.url"
-        );
-    }
-
-    #[test]
     fn pasted_reference_hint_preserves_spaces() {
         // Spaces in vault and item names must survive into the translation
         // hint, since users paste references straight from the 1Password app.
@@ -1729,6 +2408,80 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn set_conceals_the_value_field_on_new_items() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(std::sync::Arc::new(|command, stdin| {
+            let args = command_args(command);
+            if args == ["item", "list", "--vault", "Personal", "--format", "json"] {
+                return Ok("[]".to_string());
+            }
+            assert_eq!(args, ["item", "create", "--vault", "Personal", "-"]);
+            let template: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
+            assert_eq!(template["title"], "secretspec/proj/prod/API_KEY");
+            assert_eq!(template["category"], "SECURE_NOTE");
+            assert_eq!(
+                template["fields"],
+                serde_json::json!([
+                    {"label": "project", "type": "STRING", "value": "proj"},
+                    {"label": "key", "type": "STRING", "value": "API_KEY"},
+                    {"label": "value", "type": "CONCEALED", "value": "test secret"},
+                ])
+            );
+            Ok(String::new())
+        }));
+
+        provider
+            .set(
+                Address::Convention {
+                    project: "proj",
+                    profile: "prod",
+                    key: "API_KEY",
+                },
+                &SecretBytes::from_utf8("test secret"),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn set_conceals_the_value_field_when_updating_items() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(std::sync::Arc::new(|command, stdin| {
+            let args = command_args(command);
+            if args == ["item", "list", "--vault", "Personal", "--format", "json"] {
+                return Ok(
+                    r#"[{"id":"item-1","title":"secretspec/proj/prod/API_KEY"}]"#.to_string(),
+                );
+            }
+            if args
+                == [
+                    "item", "get", "item-1", "--vault", "Personal", "--format", "json",
+                ]
+            {
+                return Ok(
+                    r#"{"id":"item-1","fields":[{"label":"value","type":"STRING","value":"old"}]}"#
+                        .to_string(),
+                );
+            }
+            assert_eq!(args, ["item", "edit", "item-1", "--vault", "Personal"]);
+            let edited: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
+            assert_eq!(edited["fields"][0]["type"], "CONCEALED");
+            assert_eq!(edited["fields"][0]["value"], "test secret");
+            Ok(String::new())
+        }));
+
+        provider
+            .set(
+                Address::Convention {
+                    project: "proj",
+                    profile: "prod",
+                    key: "API_KEY",
+                },
+                &SecretBytes::from_utf8("test secret"),
+            )
+            .unwrap();
+    }
+
     fn framed_output(template: &InjectTemplate, values: &[&str]) -> String {
         let mut output = String::new();
         for ((start, end), value) in template.frames.iter().zip(values) {
@@ -1739,10 +2492,10 @@ mod tests {
         output
     }
 
-    fn secret_matches(results: &HashMap<String, SecretString>, name: &str, expected: &str) -> bool {
+    fn secret_matches(results: &HashMap<String, SecretBytes>, name: &str, expected: &str) -> bool {
         results
             .get(name)
-            .is_some_and(|value| value.expose_secret() == expected)
+            .is_some_and(|value| value.expose_secret() == expected.as_bytes())
     }
 
     #[test]
@@ -1823,6 +2576,74 @@ mod tests {
             assert!(!error.contains(sensitive));
             assert!(!error.contains(&output));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_credential_bytes_reach_op_without_environment_fallback() {
+        use crate::config::{CredentialSource, NativeAddress};
+        use std::os::unix::ffi::OsStrExt;
+
+        let _lock = crate::tests::scrub_resolution_env();
+        let _env = crate::tests::EnvVarGuard::set(OP_SERVICE_ACCOUNT_TOKEN_ENV, "another-identity");
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"explicit-token\xff";
+        std::fs::write(dir.path().join("token"), bytes).unwrap();
+        let secrets = crate::tests::secrets_with_credential_alias(
+            "onepassword://",
+            HashMap::from([(
+                SERVICE_ACCOUNT_TOKEN.into(),
+                CredentialSource {
+                    provider: format!("file://{}", dir.path().display()),
+                    reference: Some(NativeAddress {
+                        item: "token".into(),
+                        ..Default::default()
+                    }),
+                },
+            )]),
+        );
+        let credentials = secrets
+            .resolve_provider_credentials("target", "default")
+            .unwrap();
+
+        let mut provider = OnePasswordProvider::new(OnePasswordConfig::default());
+        provider.with_credentials(credentials);
+        provider.command_override = Some(std::sync::Arc::new(move |command, _| {
+            let token = command
+                .get_envs()
+                .find(|(key, _)| *key == OP_SERVICE_ACCOUNT_TOKEN_ENV)
+                .unwrap()
+                .1
+                .unwrap();
+            assert_eq!(token.as_bytes(), bytes);
+            Ok("selected explicit credential".into())
+        }));
+        assert_eq!(
+            provider.execute_op_command(&["whoami"], None).unwrap(),
+            "selected explicit credential"
+        );
+
+        let scope = provider.auth_scope_key();
+        provider.with_credentials(ProviderCredentials::from([(
+            SERVICE_ACCOUNT_TOKEN.into(),
+            SecretBytes::from_slice(b"explicit-token\xfe"),
+        )]));
+        assert_ne!(scope, provider.auth_scope_key());
+    }
+
+    #[test]
+    fn nul_credential_fails_before_op_can_use_another_identity() {
+        let _lock = crate::tests::scrub_resolution_env();
+        let _env = crate::tests::EnvVarGuard::set(OP_SERVICE_ACCOUNT_TOKEN_ENV, "another-identity");
+        let mut provider = OnePasswordProvider::new(OnePasswordConfig::default());
+        provider.with_credentials(ProviderCredentials::from([(
+            SERVICE_ACCOUNT_TOKEN.into(),
+            SecretBytes::from_slice(b"private-token\0"),
+        )]));
+        provider.command_override = Some(std::sync::Arc::new(|_, _| panic!("op must not run")));
+        let error = provider.execute_op_command(&["whoami"], None).unwrap_err();
+        assert!(error.to_string().contains("NUL"));
+        assert!(!format!("{error:?}: {error}").contains("private-token"));
     }
 
     #[test]
@@ -1969,6 +2790,10 @@ mod tests {
                 Some("inject") => Err(SecretSpecError::ProviderOperationFailed(
                     "one field is missing".to_string(),
                 )),
+                // Recovery's vault listing: the item exists (only the field is
+                // missing), so both refs stay retained and fall through to the
+                // per-secret reads below.
+                Some("item") => Ok(r#"[{"id":"item-id","title":"Item"}]"#.to_string()),
                 Some("read") if args.last().is_some_and(|arg| arg.ends_with("/present")) => {
                     Ok("available".to_string())
                 }
@@ -1998,8 +2823,9 @@ mod tests {
             .unwrap();
 
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4, "inject + one vault listing + two reads");
         assert_eq!(calls[0], ["inject"]);
+        assert_eq!(calls.iter().filter(|args| args[0] == "item").count(), 1);
         assert_eq!(calls.iter().filter(|args| args[0] == "read").count(), 2);
         assert!(secret_matches(&results, "PRESENT", "available"));
         assert!(!results.contains_key("MISSING"));
@@ -2035,6 +2861,12 @@ mod tests {
                         "one field is missing".to_string(),
                     ));
                 }
+                if args.first().is_some_and(|arg| arg == "item") {
+                    // Recovery's vault listing: the item exists, so every ref
+                    // stays retained and falls through to the per-secret reads
+                    // this test measures the concurrency of.
+                    return Ok(r#"[{"id":"item-id","title":"Item"}]"#.to_string());
+                }
 
                 assert_eq!(args.first().map(String::as_str), Some("read"));
                 reads.fetch_add(1, Ordering::SeqCst);
@@ -2046,12 +2878,16 @@ mod tests {
             }
         }));
 
-        let references: Vec<String> = (0..10)
-            .map(|index| format!("op://Personal/Item/field-{index}"))
+        let refs: Vec<BatchRef> = (0..10)
+            .map(|index| BatchRef {
+                uri: format!("op://Personal/Item/field-{index}"),
+                vault: "Personal".to_string(),
+                item: "Item".to_string(),
+            })
             .collect();
-        let values = provider.read_reference_uris(&references).unwrap();
+        let values = provider.read_reference_uris(&refs).unwrap();
 
-        assert_eq!(reads.load(Ordering::SeqCst), references.len());
+        assert_eq!(reads.load(Ordering::SeqCst), refs.len());
         assert!(
             peak.load(Ordering::SeqCst) <= 3,
             "fallback exceeded the configured concurrency cap"
@@ -2060,11 +2896,665 @@ mod tests {
             peak.load(Ordering::SeqCst) >= 2,
             "fallback unexpectedly processed every reference serially"
         );
-        assert!(values.iter().zip(&references).all(|(value, reference)| {
+        assert!(values.iter().zip(&refs).all(|(value, r)| {
             value
                 .as_ref()
-                .is_some_and(|value| value.expose_secret() == reference)
+                .is_some_and(|value| value.expose_secret() == r.uri.as_bytes())
         }));
+    }
+
+    #[test]
+    fn auth_failure_on_inject_fails_fast_without_fanout() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, _stdin| {
+            observed.lock().unwrap().push(command_args(command));
+            Err(SecretSpecError::ProviderOperationFailed(
+                "[ERROR] 2026/08/14 00:00:00 error initializing client: found no accounts for filter \"x\"".to_string(),
+            ))
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let error = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("error initializing client"));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "auth failure must not retry or fan out"
+        );
+    }
+
+    #[test]
+    fn inject_error_classification_separates_auth_from_data() {
+        let auth_authentication_required =
+            SecretSpecError::ProviderOperationFailed(AUTH_REQUIRED_HELP.to_string());
+        let auth_authorization_prompt = SecretSpecError::ProviderOperationFailed(
+            "[ERROR] 2026/08/14 00:00:00 authorization prompt dismissed, please try again"
+                .to_string(),
+        );
+        let auth_error_initializing_client = SecretSpecError::ProviderOperationFailed(
+            "[ERROR] 2026/08/14 00:00:00 error initializing client: found no accounts for filter \"x\"".to_string(),
+        );
+        let cli_not_installed =
+            SecretSpecError::ProviderOperationFailed(OP_NOT_INSTALLED_HELP.to_string());
+        let data = SecretSpecError::ProviderOperationFailed(
+            "[ERROR] 2026/08/14 00:00:00 could not resolve item UUID for item X: could not find item X in vault abc".to_string(),
+        );
+        assert!(!inject_error_is_recoverable(&auth_authentication_required));
+        assert!(!inject_error_is_recoverable(&auth_authorization_prompt));
+        assert!(!inject_error_is_recoverable(
+            &auth_error_initializing_client
+        ));
+        assert!(!inject_error_is_recoverable(&cli_not_installed));
+        assert!(inject_error_is_recoverable(&data));
+
+        for item in [
+            "Authentication Required",
+            "Authorization Prompt",
+            "Error Initializing Client",
+        ] {
+            let missing_item = SecretSpecError::ProviderOperationFailed(format!(
+                "[ERROR] 2026/08/14 00:00:00 could not resolve item UUID for item {item}: could not find item {item} in vault abc"
+            ));
+            assert!(
+                inject_error_is_recoverable(&missing_item),
+                "auth-like item name {item:?} must remain a recoverable data error"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_item_drops_ref_and_retries_batch_once() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let mut log = observed.lock().unwrap();
+            let call_index = log.len();
+            log.push((args.clone(), stdin.map(str::to_string)));
+            drop(log);
+            match call_index {
+                0 => {
+                    assert!(args.contains(&"inject".to_string()));
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                    ))
+                }
+                1 => {
+                    assert_eq!(
+                        args,
+                        [
+                            "item",
+                            "list",
+                            "--vault",
+                            "Personal",
+                            "--include-archive",
+                            "--format",
+                            "json"
+                        ]
+                    );
+                    Ok(
+                        r#"[{"id":"aaa111","title":"API Key"},{"id":"bbb222","title":"Database"}]"#
+                            .to_string(),
+                    )
+                }
+                2 => {
+                    let template = stdin.expect("retry inject stdin").to_string();
+                    assert!(args.contains(&"inject".to_string()));
+                    assert!(
+                        !template.contains("Ghost"),
+                        "dropped ref must not be retried"
+                    );
+                    Ok(template
+                        .replace("{{ op://Personal/API Key/password }}", "alpha")
+                        .replace("{{ op://Personal/Database/secret }}", "beta"))
+                }
+                _ => panic!("no further op calls expected"),
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert!(secret_matches(&results, "FIRST", "alpha"));
+        assert!(secret_matches(&results, "SECOND", "beta"));
+        assert!(
+            !results.contains_key("GHOST"),
+            "missing item resolves as absent"
+        );
+    }
+
+    #[test]
+    fn missing_item_check_is_case_insensitive_and_retains_match() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let mut log = observed.lock().unwrap();
+            let call_index = log.len();
+            log.push((args.clone(), stdin.map(str::to_string)));
+            drop(log);
+            match call_index {
+                0 => {
+                    assert!(args.contains(&"inject".to_string()));
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                    ))
+                }
+                1 => {
+                    assert_eq!(
+                        args,
+                        [
+                            "item",
+                            "list",
+                            "--vault",
+                            "Personal",
+                            "--include-archive",
+                            "--format",
+                            "json"
+                        ]
+                    );
+                    // Listing returns the title lower-cased; the ref uses "API Key".
+                    // The match must be case-insensitive, so this ref stays retained.
+                    Ok(
+                        r#"[{"id":"aaa111","title":"api key"},{"id":"bbb222","title":"Database"}]"#
+                            .to_string(),
+                    )
+                }
+                2 => {
+                    let template = stdin.expect("retry inject stdin").to_string();
+                    assert!(args.contains(&"inject".to_string()));
+                    assert!(
+                        !template.contains("Ghost"),
+                        "dropped ref must not be retried"
+                    );
+                    assert!(
+                        template.contains("{{ op://Personal/API Key/password }}"),
+                        "case-different title match must retain the ref for retry"
+                    );
+                    Ok(template
+                        .replace("{{ op://Personal/API Key/password }}", "alpha")
+                        .replace("{{ op://Personal/Database/secret }}", "beta"))
+                }
+                _ => panic!("no further op calls expected"),
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert!(secret_matches(&results, "FIRST", "alpha"));
+        assert!(secret_matches(&results, "SECOND", "beta"));
+        assert!(
+            !results.contains_key("GHOST"),
+            "missing item resolves as absent"
+        );
+    }
+
+    #[test]
+    fn multi_vault_recovery_lists_each_vault_once() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            observed.lock().unwrap().push(args.clone());
+            if args.contains(&"inject".to_string()) {
+                return Err(SecretSpecError::ProviderOperationFailed(
+                    "[ERROR] could not resolve item UUID for item X: could not find item X in vault abc".to_string(),
+                ));
+            }
+            if args.first().map(String::as_str) == Some("item") {
+                let vault = args.get(3).expect("--vault value").as_str();
+                let body = match vault {
+                    "Personal" => r#"[{"id":"aaa111","title":"API Key"}]"#,
+                    "Work" => r#"[{"id":"bbb222","title":"Secret"}]"#,
+                    other => panic!("unexpected vault {other}"),
+                };
+                return Ok(body.to_string());
+            }
+            assert_eq!(args.first().map(String::as_str), Some("read"));
+            assert!(stdin.is_none());
+            Ok(format!("value-for-{}", args.last().expect("reference URI")))
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Secret".to_string(),
+            field: Some("value".to_string()),
+            vault: Some("Work".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        let list_calls: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|args| args.first().map(String::as_str) == Some("item"))
+            .collect();
+        assert_eq!(
+            list_calls.len(),
+            2,
+            "one `item list` call per distinct vault"
+        );
+        let listed_vaults: HashSet<&str> = list_calls.iter().map(|args| args[3].as_str()).collect();
+        assert!(listed_vaults.contains("Personal"));
+        assert!(listed_vaults.contains("Work"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.first().map(String::as_str) == Some("inject"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.first().map(String::as_str) == Some("read"))
+                .count(),
+            2
+        );
+        assert!(secret_matches(
+            &results,
+            "FIRST",
+            "value-for-op://Personal/API Key/password"
+        ));
+        assert!(secret_matches(
+            &results,
+            "SECOND",
+            "value-for-op://Work/Secret/value"
+        ));
+    }
+
+    #[test]
+    fn failed_retry_falls_back_to_reads_for_retained_refs_only() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let mut log = observed.lock().unwrap();
+            let call_index = log.len();
+            log.push((args.clone(), stdin.map(str::to_string)));
+            drop(log);
+            match call_index {
+                0 => Err(SecretSpecError::ProviderOperationFailed(
+                    "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                )),
+                1 => {
+                    assert_eq!(args, ["item", "list", "--vault", "Personal", "--include-archive", "--format", "json"]);
+                    Ok(r#"[{"id":"aaa111","title":"API Key"},{"id":"bbb222","title":"Database"}]"#.to_string())
+                }
+                2 => {
+                    assert!(args.contains(&"inject".to_string()));
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] item 'Personal/API Key' does not have a field 'password'".to_string(),
+                    ))
+                }
+                index => {
+                    assert_eq!(args[0], "read", "post-retry recovery must use per-ref reads");
+                    let uri = &args[2];
+                    assert!(!uri.contains("Ghost"), "dropped ref must not be individually read");
+                    assert!(index <= 4, "exactly one read per retained ref");
+                    if uri.contains("API Key") {
+                        Err(SecretSpecError::ProviderOperationFailed(
+                            "[ERROR] item Personal/API Key doesn't have a field password".to_string(),
+                        ))
+                    } else {
+                        Ok("beta".to_string())
+                    }
+                }
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            5,
+            "inject, list, retry inject, 2 reads"
+        );
+        assert!(
+            !results.contains_key("GHOST"),
+            "listed-missing ref stays absent, never read"
+        );
+        assert!(
+            !results.contains_key("FIRST"),
+            "field-miss on read resolves as absent"
+        );
+        assert!(secret_matches(&results, "SECOND", "beta"));
+    }
+
+    #[test]
+    fn failed_item_list_falls_back_to_reads_for_all_refs() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let mut log = observed.lock().unwrap();
+            let call_index = log.len();
+            log.push((args.clone(), stdin.map(str::to_string)));
+            drop(log);
+            match call_index {
+                0 => Err(SecretSpecError::ProviderOperationFailed(
+                    "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                )),
+                1 => {
+                    assert_eq!(args, ["item", "list", "--vault", "Personal", "--include-archive", "--format", "json"]);
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] vault listing unavailable".to_string(),
+                    ))
+                }
+                index => {
+                    assert_eq!(args[0], "read", "full fallback must use per-ref reads");
+                    let uri = &args[2];
+                    assert!(index <= 4, "exactly one read per ref, including the dropped one");
+                    if uri.contains("Ghost") {
+                        Err(SecretSpecError::ProviderOperationFailed(
+                            "[ERROR] \"Ghost\" isn't an item in this vault".to_string(),
+                        ))
+                    } else if uri.contains("API Key") {
+                        Ok("alpha".to_string())
+                    } else {
+                        Ok("beta".to_string())
+                    }
+                }
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap();
+
+        let observed_calls = calls.lock().unwrap();
+        assert_eq!(observed_calls.len(), 5, "inject, list, 3 reads");
+        assert!(
+            observed_calls[2..]
+                .iter()
+                .any(|(args, _)| args[2].contains("Ghost")),
+            "an unresolvable vault listing must still individually read every ref, including Ghost"
+        );
+        drop(observed_calls);
+        assert!(
+            !results.contains_key("GHOST"),
+            "missing item resolves as absent"
+        );
+        assert!(secret_matches(&results, "FIRST", "alpha"));
+        assert!(secret_matches(&results, "SECOND", "beta"));
+    }
+
+    #[test]
+    fn auth_error_on_item_list_fails_fast() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, _stdin| {
+            let args = command_args(command);
+            let mut calls = observed.lock().unwrap();
+            let call_index = calls.len();
+            calls.push(args.clone());
+            drop(calls);
+            match call_index {
+                0 => Err(SecretSpecError::ProviderOperationFailed(
+                    "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                )),
+                1 => {
+                    assert_eq!(args.first().map(String::as_str), Some("item"));
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] error initializing client: found no accounts for filter \"x\""
+                            .to_string(),
+                    ))
+                }
+                _ => panic!("no per-reference reads after an auth failure"),
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let error = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+            ])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("error initializing client"));
+        assert_eq!(calls.lock().unwrap().len(), 2, "inject, item list");
+    }
+
+    #[test]
+    fn auth_error_on_retry_inject_fails_fast() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let mut log = observed.lock().unwrap();
+            let call_index = log.len();
+            log.push((args.clone(), stdin.map(str::to_string)));
+            drop(log);
+            match call_index {
+                0 => Err(SecretSpecError::ProviderOperationFailed(
+                    "[ERROR] could not resolve item UUID for item Ghost: could not find item Ghost in vault abc".to_string(),
+                )),
+                1 => {
+                    assert_eq!(args, ["item", "list", "--vault", "Personal", "--include-archive", "--format", "json"]);
+                    Ok(r#"[{"id":"aaa111","title":"API Key"},{"id":"bbb222","title":"Database"}]"#.to_string())
+                }
+                2 => {
+                    assert!(args.contains(&"inject".to_string()));
+                    Err(SecretSpecError::ProviderOperationFailed(
+                        "[ERROR] error initializing client: found no accounts for filter \"x\"".to_string(),
+                    ))
+                }
+                _ => panic!("no calls after auth failure"),
+            }
+        }));
+
+        let first = crate::config::NativeAddress {
+            item: "API Key".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let ghost = crate::config::NativeAddress {
+            item: "Ghost".to_string(),
+            field: Some("credential".to_string()),
+            ..Default::default()
+        };
+        let second = crate::config::NativeAddress {
+            item: "Database".to_string(),
+            field: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let error = provider
+            .get_many(&[
+                ("FIRST", Address::Native(&first)),
+                ("GHOST", Address::Native(&ghost)),
+                ("SECOND", Address::Native(&second)),
+            ])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("error initializing client"));
+        assert_eq!(calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn missing_item_check_matches_by_id() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, _stdin| {
+            let args = command_args(command);
+            observed.lock().unwrap().push(args.clone());
+            assert_eq!(
+                args,
+                [
+                    "item",
+                    "list",
+                    "--vault",
+                    "Personal",
+                    "--include-archive",
+                    "--format",
+                    "json"
+                ]
+            );
+            Ok(r#"[{"id":"aaa111","title":"Something Else"}]"#.to_string())
+        }));
+
+        let refs = vec![BatchRef {
+            uri: "op://Personal/aaa111/password".to_string(),
+            vault: "Personal".to_string(),
+            item: "aaa111".to_string(),
+        }];
+
+        let flags = provider
+            .flag_refs_with_existing_items(&refs)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            flags,
+            [true],
+            "a ref whose item matches the listing entry's id (not its title) must be retained, not dropped"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2078,13 +3568,27 @@ mod tests {
             let args = command_args(command);
             observed.lock().unwrap().push(args.clone());
             match args.as_slice() {
-                [command, list, ..] if command == "item" && list == "list" => Ok(
-                    r#"[{"id":"whole-id","title":"Whole Item"}]"#.to_string(),
-                ),
-                [command, get, id, ..]
-                    if command == "item" && get == "get" && id == "whole-id" =>
+                [command, list, ..] if command == "item" && list == "list" => {
+                    Ok(r#"[{"id":"whole-id","title":"Whole Item"}]"#.to_string())
+                }
+                [
+                    command,
+                    get,
+                    stdin_arg,
+                    vault_flag,
+                    vault,
+                    format_flag,
+                    format,
+                ] if command == "item"
+                    && get == "get"
+                    && stdin_arg == "-"
+                    && vault_flag == "--vault"
+                    && vault == "Personal"
+                    && format_flag == "--format"
+                    && format == "json" =>
                 {
-                    Ok(r#"{"fields":[{"id":"value","type":"STRING","label":"value","value":"whole value"}]}"#.to_string())
+                    assert_eq!(stdin, Some(r#"[{"id":"whole-id"}]"#));
+                    Ok(r#"{"id":"whole-id","fields":[{"id":"value","type":"STRING","label":"value","value":"whole value"}]}"#.to_string())
                 }
                 [command] if command == "inject" => Ok(stdin
                     .expect("inject stdin")
@@ -2138,6 +3642,114 @@ mod tests {
     }
 
     #[test]
+    fn whole_item_batch_uses_one_get_process_and_maps_results_by_id() {
+        use std::sync::{Arc, Mutex};
+
+        let listed = serde_json::Value::Array(
+            (0..10)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("item-{index}"),
+                        "title": format!("Secret {index}"),
+                    })
+                })
+                .collect(),
+        )
+        .to_string();
+        // `op item get --format json` emits a stream of JSON documents. Use
+        // reverse order to prove results are associated by item ID, not by the
+        // order in which the CLI returns them.
+        let fetched = (0..10)
+            .rev()
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("item-{index}"),
+                    "fields": [{
+                        "id": "value",
+                        "type": if index % 2 == 0 { "STRING" } else { "CONCEALED" },
+                        "label": "value",
+                        "value": format!("value-{index}"),
+                    }],
+                })
+                .to_string()
+            })
+            .collect::<String>();
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<String>, Option<String>)>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            observed
+                .lock()
+                .unwrap()
+                .push((args.clone(), stdin.map(str::to_string)));
+            match args.as_slice() {
+                [command, list, ..] if command == "item" && list == "list" => {
+                    assert!(stdin.is_none());
+                    Ok(listed.clone())
+                }
+                [
+                    command,
+                    get,
+                    stdin_arg,
+                    vault_flag,
+                    vault,
+                    format_flag,
+                    format,
+                ] if command == "item"
+                    && get == "get"
+                    && stdin_arg == "-"
+                    && vault_flag == "--vault"
+                    && vault == "Personal"
+                    && format_flag == "--format"
+                    && format == "json" =>
+                {
+                    assert!(stdin.is_some());
+                    Ok(fetched.clone())
+                }
+                _ => unreachable!("unexpected mocked command"),
+            }
+        }));
+
+        let names: Vec<String> = (0..10).map(|index| format!("SECRET_{index}")).collect();
+        let addresses: Vec<crate::config::NativeAddress> = (0..10)
+            .map(|index| crate::config::NativeAddress {
+                item: format!("Secret {index}"),
+                ..Default::default()
+            })
+            .collect();
+        let requests: Vec<(&str, Address<'_>)> = names
+            .iter()
+            .zip(&addresses)
+            .map(|(name, address)| (name.as_str(), Address::Native(address)))
+            .collect();
+
+        let results = provider.get_many(&requests).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one list process and one get process");
+        assert_eq!(
+            calls[1].0,
+            [
+                "item", "get", "-", "--vault", "Personal", "--format", "json"
+            ]
+        );
+        let batch_input = calls[1].1.as_deref().expect("batch item IDs on stdin");
+        let batch_input: Vec<serde_json::Value> = serde_json::from_str(batch_input).unwrap();
+        assert_eq!(batch_input.len(), 10);
+        for index in 0..10 {
+            let item_id = format!("item-{index}");
+            assert!(batch_input.iter().any(|entry| entry["id"] == item_id));
+            assert!(secret_matches(
+                &results,
+                &format!("SECRET_{index}"),
+                &format!("value-{index}")
+            ));
+        }
+    }
+
+    #[test]
     fn empty_batch_does_not_invoke_op() {
         use std::sync::Arc;
 
@@ -2147,6 +3759,885 @@ mod tests {
         }));
 
         assert!(provider.get_many(&[]).unwrap().is_empty());
+    }
+
+    /// A value that would be mangled or leaked by any argv or shell handling.
+    /// It embeds [`EDIT_SENTINEL`] between its escape-requiring characters.
+    const EDIT_SECRET: &str = "n3w=s3cr\"t\\ edit-sentinel-5d1c with spaces\nsecond line 🔐";
+
+    /// A part of [`EDIT_SECRET`] that JSON, shell, and argv escaping all leave
+    /// unchanged, so a leak of the secret in escaped form still contains it.
+    const EDIT_SENTINEL: &str = "edit-sentinel-5d1c";
+
+    /// One observed `op` invocation: its arguments, environment values, and
+    /// stdin.
+    #[derive(Debug)]
+    struct EditCall {
+        args: Vec<String>,
+        env_values: Vec<String>,
+        stdin: Option<String>,
+    }
+
+    /// A login item in the shape `op item get --format json` returns, with
+    /// keys secretspec never models so the test can prove they round-trip.
+    fn login_item_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "itemid0000000000000000000a",
+            "title": "Postgres",
+            "version": 7,
+            "vault": { "id": "vaultid000000000000000000a", "name": "Infra" },
+            "category": "LOGIN",
+            "last_edited_by": "USERID",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-02-01T00:00:00Z",
+            "additional_information": "admin",
+            "urls": [{ "primary": true, "href": "https://db.example" }],
+            "tags": ["infra"],
+            "sections": [
+                { "id": "add more" },
+                { "id": "sec-api", "label": "API" }
+            ],
+            "fields": [
+                {
+                    "id": "username",
+                    "type": "STRING",
+                    "purpose": "USERNAME",
+                    "label": "username",
+                    "value": "admin",
+                    "reference": "op://Infra/Postgres/username"
+                },
+                {
+                    "id": "password",
+                    "type": "CONCEALED",
+                    "purpose": "PASSWORD",
+                    "label": "password",
+                    "value": "old-password",
+                    "entropy": 60.5,
+                    "password_details": { "strength": "FANTASTIC" },
+                    "reference": "op://Infra/Postgres/password"
+                },
+                {
+                    "id": "fld-token",
+                    "section": { "id": "sec-api", "label": "API" },
+                    "type": "CONCEALED",
+                    "label": "token",
+                    "value": "old-token",
+                    "reference": "op://Infra/Postgres/API/token"
+                },
+                {
+                    "id": "fld-client",
+                    "section": { "id": "sec-api" },
+                    "type": "STRING",
+                    "label": "client id",
+                    "value": "client-123"
+                }
+            ]
+        })
+    }
+
+    /// Installs an `op` stand-in that answers `item list` with `listing`,
+    /// `item get` with `item`, and `item edit` with nothing, recording every
+    /// call.
+    fn edit_harness(
+        provider: &mut OnePasswordProvider,
+        listing: serde_json::Value,
+        item: serde_json::Value,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<EditCall>>> {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<EditCall>::new()));
+        let observed = Arc::clone(&calls);
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            let env_values = command
+                .get_envs()
+                .filter_map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+                .collect();
+            observed.lock().unwrap().push(EditCall {
+                args: args.clone(),
+                env_values,
+                stdin: stdin.map(str::to_string),
+            });
+            match (args[0].as_str(), args[1].as_str()) {
+                ("item", "list") => Ok(listing.to_string()),
+                ("item", "get") => Ok(item.to_string()),
+                ("item", "edit") => Ok(String::new()),
+                _ => panic!("unexpected op invocation: {args:?}"),
+            }
+        }));
+        calls
+    }
+
+    /// No argument or environment value of any `op` invocation carries the
+    /// secret, raw or escaped.
+    fn assert_secret_off_command_lines(calls: &[EditCall]) {
+        assert!(EDIT_SECRET.contains(EDIT_SENTINEL));
+        for call in calls {
+            for text in call.args.iter().chain(&call.env_values) {
+                assert!(!text.contains(EDIT_SECRET), "secret leaked into {text:?}");
+                assert!(
+                    !text.contains(EDIT_SENTINEL),
+                    "escaped secret leaked into {text:?}"
+                );
+                for line in EDIT_SECRET.lines() {
+                    assert!(!text.contains(line), "secret fragment leaked into {text:?}");
+                }
+            }
+        }
+    }
+
+    fn edit_stdin(call: &EditCall) -> serde_json::Value {
+        serde_json::from_str(call.stdin.as_deref().expect("edited item on stdin")).unwrap()
+    }
+
+    fn set_ref(
+        provider: &OnePasswordProvider,
+        section: Option<&str>,
+        field: Option<&str>,
+    ) -> Result<()> {
+        let addr = crate::config::NativeAddress {
+            item: "Postgres".into(),
+            section: section.map(str::to_string),
+            field: field.map(str::to_string),
+            ..Default::default()
+        };
+        provider.set(Address::Native(&addr), &SecretBytes::from_utf8(EDIT_SECRET))
+    }
+
+    /// The expected read and edit invocations of a reference write.
+    fn assert_reference_edit_calls(calls: &[EditCall]) {
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].args,
+            [
+                "item", "get", "Postgres", "--vault", "Infra", "--format", "json"
+            ]
+        );
+        assert!(calls[0].stdin.is_none());
+        assert_eq!(
+            calls[1].args,
+            [
+                "item",
+                "edit",
+                "itemid0000000000000000000a",
+                "--vault",
+                "Infra"
+            ]
+        );
+        assert_secret_off_command_lines(calls);
+    }
+
+    #[test]
+    fn reference_write_pipes_whole_item_with_only_the_target_value_changed() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+
+        set_ref(&provider, Some("API"), Some("token")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"][2]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn reference_write_matches_fields_and_sections_by_id_or_section_table_label() {
+        // Field and section named by id.
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+        set_ref(&provider, Some("sec-api"), Some("fld-client")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"][3]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+        drop(calls);
+
+        // The field's `section` object carries only an id; the section's
+        // label comes from the item's `sections` table.
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+        set_ref(&provider, Some("API"), Some("client id")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        assert_eq!(edit_stdin(&calls[1]), expected);
+        drop(calls);
+
+        // Without a section, a built-in field matches by id.
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+        set_ref(&provider, None, Some("password")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"][1]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn reference_write_appends_a_missing_field_to_an_existing_section() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+
+        set_ref(&provider, Some("API"), Some("webhook secret")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "section": { "id": "sec-api", "label": "API" },
+                "type": "STRING",
+                "label": "webhook secret",
+                "value": EDIT_SECRET
+            }));
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn reference_write_appends_a_missing_section_and_field() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+
+        set_ref(&provider, Some("Replica"), Some("password")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let edited = edit_stdin(&calls[1]);
+        let new_section = &edited["sections"][2];
+        let section_id = new_section["id"].as_str().expect("new section id");
+        assert!(!section_id.is_empty());
+        assert_eq!(
+            *new_section,
+            serde_json::json!({ "id": section_id, "label": "Replica" })
+        );
+
+        let mut expected = login_item_json();
+        expected["sections"]
+            .as_array_mut()
+            .unwrap()
+            .push(new_section.clone());
+        expected["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "section": { "id": section_id, "label": "Replica" },
+                "type": "STRING",
+                "label": "password",
+                "value": EDIT_SECRET
+            }));
+        assert_eq!(edited, expected);
+        // The appended section is declared, so `op` keeps the new field.
+        ensure_field_sections_declared(&edited, "Postgres").unwrap();
+    }
+
+    #[test]
+    fn whole_item_reference_write_appends_a_missing_value_field() {
+        // An item with no `sections` key. Its sectioned fields go too: an
+        // item holding fields in undeclared sections is refused.
+        let mut item = login_item_json();
+        item.as_object_mut().unwrap().remove("sections");
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| field.get("section").is_none());
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item.clone());
+
+        set_ref(&provider, None, None).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = item;
+        expected["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "type": "STRING",
+                "label": "value",
+                "value": EDIT_SECRET
+            }));
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    /// Adds a `Database` section and, in it, a field with `label` and
+    /// `value`.
+    fn push_database_field(item: &mut serde_json::Value, label: &str, value: &str) {
+        let sections = item["sections"].as_array_mut().unwrap();
+        if !sections.iter().any(|s| s["id"] == "sec-db") {
+            sections.push(serde_json::json!({ "id": "sec-db", "label": "Database" }));
+        }
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": format!("fld-db-{label}"),
+                "section": { "id": "sec-db", "label": "Database" },
+                "type": "CONCEALED",
+                "label": label,
+                "value": value
+            }));
+    }
+
+    #[test]
+    fn reference_write_without_a_section_prefers_the_top_level_field() {
+        // A built-in field shadowed by a sectioned custom field of the same
+        // name: `password` with no section writes the built-in, as the
+        // `password=<v>` assignment did.
+        let mut item = login_item_json();
+        push_database_field(&mut item, "password", "db-password");
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item.clone());
+        set_ref(&provider, None, Some("password")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = item;
+        expected["fields"][1]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+        drop(calls);
+
+        // A top-level custom field shadowed the same way.
+        let mut item = login_item_json();
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "fld-region", "type": "STRING", "label": "region", "value": "us"
+            }));
+        push_database_field(&mut item, "region", "eu");
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item.clone());
+        set_ref(&provider, None, Some("region")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = item;
+        expected["fields"][4]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn reference_write_without_a_section_falls_back_to_a_sectioned_field() {
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+
+        set_ref(&provider, None, Some("token")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"][2]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn reference_write_refuses_ambiguous_fields_without_editing() {
+        let top_level_token = |id: &str, value: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "CONCEALED",
+                "label": "token",
+                "value": value
+            })
+        };
+        // Two top-level fields share the name; the sectioned `token` does
+        // not join their tier.
+        let mut two_top_level = login_item_json();
+        let fields = two_top_level["fields"].as_array_mut().unwrap();
+        fields.push(top_level_token("fld-token-2", "other-token"));
+        fields.push(top_level_token("fld-token-3", "third-token"));
+        // No top-level field has the name, and two sectioned fields do.
+        let mut two_sectioned = login_item_json();
+        push_database_field(&mut two_sectioned, "token", "db-token");
+
+        for item in [two_top_level, two_sectioned] {
+            let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+            let calls = edit_harness(&mut provider, serde_json::json!([]), item);
+
+            let error = set_ref(&provider, None, Some("token"))
+                .unwrap_err()
+                .to_string();
+
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "no edit may run: {:?}", calls[0].args);
+            assert_eq!(calls[0].args[1], "get");
+            assert_secret_off_command_lines(&calls);
+            assert!(error.contains("2 fields matching field 'token'"), "{error}");
+            for secret in [
+                EDIT_SECRET,
+                EDIT_SENTINEL,
+                "old-token",
+                "other-token",
+                "third-token",
+                "db-token",
+                "old-password",
+            ] {
+                assert!(!error.contains(secret), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn reference_write_matches_labels_ignoring_case() {
+        // `op` 2.34.0 edited the field labelled `CaseField` for the
+        // assignment `casefield=<v>` instead of adding a field.
+        let mut item = login_item_json();
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "fld-c1", "type": "STRING", "label": "CaseField", "value": "old-case"
+            }));
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item.clone());
+        set_ref(&provider, None, Some("casefield")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = item;
+        expected["fields"][4]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+        drop(calls);
+
+        // Section labels match without case too, both in the field's own
+        // `section` object and through the item's `sections` table.
+        for (section, field, index) in [("api", "TOKEN", 2), ("aPi", "Client ID", 3)] {
+            let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+            set_ref(&provider, Some(section), Some(field)).unwrap();
+            let calls = calls.lock().unwrap();
+            assert_reference_edit_calls(&calls);
+            let mut expected = login_item_json();
+            expected["fields"][index]["value"] = EDIT_SECRET.into();
+            assert_eq!(edit_stdin(&calls[1]), expected);
+        }
+    }
+
+    #[test]
+    fn reference_write_refuses_labels_differing_only_in_case() {
+        let mut item = login_item_json();
+        let fields = item["fields"].as_array_mut().unwrap();
+        for (id, label, value) in [
+            ("fld-r1", "Region", "region-one"),
+            ("fld-r2", "REGION", "region-two"),
+        ] {
+            fields.push(serde_json::json!({
+                "id": id, "type": "CONCEALED", "label": label, "value": value
+            }));
+        }
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item);
+
+        let error = set_ref(&provider, None, Some("region"))
+            .unwrap_err()
+            .to_string();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "no edit may run: {:?}", calls[0].args);
+        assert_secret_off_command_lines(&calls);
+        assert!(
+            error.contains("2 fields matching field 'region'"),
+            "{error}"
+        );
+        for secret in [EDIT_SECRET, EDIT_SENTINEL, "region-one", "region-two"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn reference_write_matches_ids_exactly() {
+        // `FLD-TOKEN` is not the id `fld-token`, and no label matches it, so
+        // a new top-level field is appended and `fld-token` keeps its value.
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+        set_ref(&provider, None, Some("FLD-TOKEN")).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = login_item_json();
+        expected["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "type": "STRING",
+                "label": "FLD-TOKEN",
+                "value": EDIT_SECRET
+            }));
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    /// Adds a field that sits in the app's unlabeled `add more` section.
+    fn push_add_more_field(item: &mut serde_json::Value) {
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "fld-extra",
+                "section": { "id": "add more" },
+                "type": "CONCEALED",
+                "label": "extra",
+                "value": "extra-secret"
+            }));
+    }
+
+    #[test]
+    fn reference_write_refuses_an_item_with_an_undeclared_field_section() {
+        // `op` 2.34.0 accepted a piped edit holding a field in section
+        // `add more` that `sections` did not declare, and dropped the field.
+        let mut item = login_item_json();
+        item["sections"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|section| section["id"] != "add more");
+        push_add_more_field(&mut item);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item);
+
+        let error = set_ref(&provider, None, Some("password"))
+            .unwrap_err()
+            .to_string();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "no edit may run: {:?}", calls[0].args);
+        assert_eq!(calls[0].args[1], "get");
+        assert_secret_off_command_lines(&calls);
+        assert!(
+            error.contains("1Password item 'Postgres' has a field in section 'add more'"),
+            "{error}"
+        );
+        for secret in [
+            EDIT_SECRET,
+            EDIT_SENTINEL,
+            "extra-secret",
+            "old-password",
+            "old-token",
+            "client-123",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn reference_write_refuses_an_item_with_an_id_less_field_section() {
+        // A field whose `section` object has no id cannot be attached to any
+        // declared section, so `op` is assumed to drop it as it drops a field
+        // in an undeclared one.
+        let mut item = login_item_json();
+        item["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "fld-orphan",
+                "section": { "label": "Orphan" },
+                "type": "CONCEALED",
+                "label": "orphan",
+                "value": "orphan-secret"
+            }));
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item);
+
+        let error = set_ref(&provider, None, Some("password"))
+            .unwrap_err()
+            .to_string();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "no edit may run: {:?}", calls[0].args);
+        assert_eq!(calls[0].args[1], "get");
+        assert_secret_off_command_lines(&calls);
+        assert!(
+            error.contains("1Password item 'Postgres' has a field in a section without an id"),
+            "{error}"
+        );
+        for secret in [
+            EDIT_SECRET,
+            EDIT_SENTINEL,
+            "orphan-secret",
+            "old-password",
+            "old-token",
+            "client-123",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn reference_write_refuses_to_append_to_a_declared_section_without_an_id() {
+        // The fetched item passes the section check, but a field appended to
+        // `Database` could name that section only by label, which `op` is
+        // assumed to drop.
+        let item = serde_json::json!({
+            "id": "I",
+            "sections": [{ "label": "Database" }],
+            "fields": []
+        });
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item);
+
+        let error = set_ref(&provider, Some("Database"), Some("password"))
+            .unwrap_err()
+            .to_string();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "no edit may run: {:?}", calls[0].args);
+        assert_eq!(calls[0].args[1], "get");
+        assert_secret_off_command_lines(&calls);
+        assert!(
+            error.contains("1Password item 'Postgres' declares section 'Database' without an id"),
+            "{error}"
+        );
+        assert!(!error.contains(EDIT_SECRET), "{error}");
+        assert!(!error.contains(EDIT_SENTINEL), "{error}");
+    }
+
+    #[test]
+    fn reference_write_edits_an_item_whose_field_sections_are_all_declared() {
+        // `login_item_json` declares `add more`.
+        let mut item = login_item_json();
+        push_add_more_field(&mut item);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), item.clone());
+
+        set_ref(&provider, None, Some("password")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_reference_edit_calls(&calls);
+        let mut expected = item;
+        expected["fields"][1]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[1]), expected);
+    }
+
+    #[test]
+    fn edit_passes_the_service_account_token_but_never_the_secret_in_the_environment() {
+        const TOKEN: &str = "ops_edit_test_token";
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        provider.with_credentials(ProviderCredentials::from([(
+            SERVICE_ACCOUNT_TOKEN.into(),
+            SecretBytes::from_utf8(TOKEN),
+        )]));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), login_item_json());
+
+        set_ref(&provider, Some("API"), Some("token")).unwrap();
+
+        let calls = calls.lock().unwrap();
+        // Also checks that no environment value carries the secret.
+        assert_reference_edit_calls(&calls);
+        for call in calls.iter() {
+            assert_eq!(call.env_values, [TOKEN], "{:?}", call.args);
+        }
+    }
+
+    #[test]
+    fn edit_errors_never_quote_the_item_json() {
+        use std::sync::Arc;
+
+        let mut provider = OnePasswordProvider::new(config("onepassword://Infra"));
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let observed = Arc::clone(&calls);
+        provider.command_override = Some(Arc::new(move |command, _stdin| {
+            *observed.lock().unwrap() += 1;
+            assert_eq!(command_args(command)[1], "get", "only the read may run");
+            // Truncated mid-string, so a parser that quoted its input would
+            // quote the neighbouring secret.
+            Ok(r#"{"id":"itemid","fields":[{"id":"password","value":"old-secret-value"#.into())
+        }));
+        let error = set_ref(&provider, None, Some("password"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("malformed JSON for item 'Postgres'"),
+            "{error}"
+        );
+        assert!(!error.contains("old-secret-value"), "{error}");
+
+        provider.command_override = Some(Arc::new(|_, _| {
+            Ok(
+                r#"{"title":"Postgres","fields":[{"id":"password","value":"old-secret-value"}]}"#
+                    .into(),
+            )
+        }));
+        let error = set_ref(&provider, None, Some("password"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("without an id"), "{error}");
+        assert!(!error.contains("old-secret-value"), "{error}");
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    /// A secretspec-created convention item, as `op item get` returns it.
+    fn convention_item_json(value_field: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "convid00000000000000000000",
+            "title": "secretspec/app/default/API_KEY",
+            "version": 2,
+            "vault": { "id": "vaultid000000000000000000b", "name": "Personal" },
+            "category": "SECURE_NOTE",
+            "tags": ["automated", "app"],
+            "fields": [
+                {
+                    "id": "notesPlain",
+                    "type": "STRING",
+                    "purpose": "NOTES",
+                    "label": "notesPlain",
+                    "reference": "op://Personal/secretspec/app/default/API_KEY/notesPlain"
+                },
+                { "id": "fld-project", "type": "STRING", "label": "project", "value": "app" },
+                { "id": "fld-key", "type": "STRING", "label": "key", "value": "API_KEY" },
+                value_field
+            ]
+        })
+    }
+
+    fn set_convention(provider: &OnePasswordProvider) -> Result<()> {
+        provider.set(
+            Address::Convention {
+                project: "app",
+                profile: "default",
+                key: "API_KEY",
+            },
+            &SecretBytes::from_utf8(EDIT_SECRET),
+        )
+    }
+
+    /// The expected list, read, and edit invocations of a convention write.
+    fn assert_convention_edit_calls(calls: &[EditCall]) {
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0].args,
+            ["item", "list", "--vault", "Personal", "--format", "json"]
+        );
+        assert_eq!(
+            calls[1].args,
+            [
+                "item",
+                "get",
+                "convid00000000000000000000",
+                "--vault",
+                "Personal",
+                "--format",
+                "json"
+            ]
+        );
+        assert_eq!(
+            calls[2].args,
+            [
+                "item",
+                "edit",
+                "convid00000000000000000000",
+                "--vault",
+                "Personal"
+            ]
+        );
+        assert_secret_off_command_lines(calls);
+    }
+
+    fn convention_listing() -> serde_json::Value {
+        serde_json::json!([
+            { "id": "otherid0000000000000000000", "title": "secretspec/app/default/OTHER" },
+            { "id": "convid00000000000000000000", "title": "secretspec/app/default/API_KEY" }
+        ])
+    }
+
+    #[test]
+    fn convention_write_to_an_existing_item_pipes_the_edit_by_item_id() {
+        let value_field = serde_json::json!({
+            "id": "fld-value", "type": "STRING", "label": "value", "value": "old-value"
+        });
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        let calls = edit_harness(
+            &mut provider,
+            convention_listing(),
+            convention_item_json(value_field),
+        );
+
+        set_convention(&provider).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_convention_edit_calls(&calls);
+        let mut expected = convention_item_json(serde_json::json!({
+            "id": "fld-value", "type": "CONCEALED", "label": "value", "value": "old-value"
+        }));
+        expected["fields"][3]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[2]), expected);
+    }
+
+    #[test]
+    fn convention_write_matches_the_value_field_by_id() {
+        let value_field = serde_json::json!({
+            "id": "value", "type": "CONCEALED", "label": "secret", "value": "old-value"
+        });
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        let calls = edit_harness(
+            &mut provider,
+            convention_listing(),
+            convention_item_json(value_field.clone()),
+        );
+
+        set_convention(&provider).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_convention_edit_calls(&calls);
+        let mut expected = convention_item_json(value_field);
+        expected["fields"][3]["value"] = EDIT_SECRET.into();
+        assert_eq!(edit_stdin(&calls[2]), expected);
+    }
+
+    #[test]
+    fn convention_write_appends_a_missing_value_field() {
+        let unrelated = serde_json::json!({
+            "id": "fld-note", "type": "STRING", "label": "note", "value": "keep me"
+        });
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        let calls = edit_harness(
+            &mut provider,
+            convention_listing(),
+            convention_item_json(unrelated.clone()),
+        );
+
+        set_convention(&provider).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_convention_edit_calls(&calls);
+        let mut expected = convention_item_json(unrelated);
+        expected["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "type": "CONCEALED",
+                "label": "value",
+                "value": EDIT_SECRET
+            }));
+        assert_eq!(edit_stdin(&calls[2]), expected);
+    }
+
+    #[test]
+    fn convention_write_for_a_new_item_still_creates_it_from_stdin() {
+        use std::sync::Arc;
+
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        let calls = edit_harness(&mut provider, serde_json::json!([]), serde_json::json!({}));
+        // `item create` is not answered by the harness's match, so route it.
+        let recorded = Arc::clone(&calls);
+        let inner = provider.command_override.take().unwrap();
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            if command_args(command)[1] == "create" {
+                recorded.lock().unwrap().push(EditCall {
+                    args: command_args(command),
+                    env_values: Vec::new(),
+                    stdin: stdin.map(str::to_string),
+                });
+                return Ok(String::new());
+            }
+            inner(command, stdin)
+        }));
+
+        set_convention(&provider).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].args,
+            ["item", "create", "--vault", "Personal", "-"]
+        );
+        assert_secret_off_command_lines(&calls);
+        let created = edit_stdin(&calls[1]);
+        assert_eq!(created["fields"][2]["label"], "value");
+        assert_eq!(created["fields"][2]["value"], EDIT_SECRET);
     }
 
     // ---------------------------------------------------------------------
@@ -2218,16 +4709,13 @@ mod tests {
     #[cfg(unix)]
     impl FakeOp {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = tempfile::tempdir().unwrap();
             let op = dir.path().join("op");
             let script = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../tests/fixtures/op-shim.sh"
             ));
-            std::fs::write(&op, script).unwrap();
-            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::fake_executable::install(&op, script);
             Self { dir }
         }
 
@@ -2272,7 +4760,7 @@ mod tests {
         }
 
         /// Fetches the ID-pinned reference the way `secretspec get` does.
-        fn get(&self, token: Option<&str>) -> Result<Option<SecretString>> {
+        fn get(&self, token: Option<&str>) -> Result<Option<SecretBytes>> {
             self.get_with_connect(token, NO_CONNECT)
         }
 
@@ -2281,7 +4769,7 @@ mod tests {
             &self,
             token: Option<&str>,
             connect: Connect,
-        ) -> Result<Option<SecretString>> {
+        ) -> Result<Option<SecretBytes>> {
             self.with_provider(token, connect, |provider| {
                 provider.get(Address::Native(&pinned_ref("password")))
             })
@@ -2293,7 +4781,7 @@ mod tests {
             &self,
             token: Option<&str>,
             fields: &[&str],
-        ) -> Result<HashMap<String, SecretString>> {
+        ) -> Result<HashMap<String, SecretBytes>> {
             let refs: Vec<_> = fields.iter().map(|field| pinned_ref(field)).collect();
             let requests: Vec<_> = fields
                 .iter()
@@ -2311,7 +4799,7 @@ mod tests {
 
         let value = fake.get(Some("ops_test_token")).unwrap().unwrap();
 
-        assert_eq!(value.expose_secret(), "shim-secret");
+        assert_eq!(value.expose_secret(), b"shim-secret");
         assert_eq!(fake.invocations(), [read_call()]);
     }
 
@@ -2324,7 +4812,7 @@ mod tests {
 
             let value = fake.get(token).unwrap().unwrap();
 
-            assert_eq!(value.expose_secret(), "shim-secret");
+            assert_eq!(value.expose_secret(), b"shim-secret");
             assert_eq!(fake.invocations(), [PROBE_CALL.to_string(), read_call()]);
         }
     }
@@ -2336,7 +4824,7 @@ mod tests {
 
         let value = fake.get_with_connect(None, CONNECT).unwrap().unwrap();
 
-        assert_eq!(value.expose_secret(), "shim-secret");
+        assert_eq!(value.expose_secret(), b"shim-secret");
         assert_eq!(fake.invocations(), [read_call()]);
     }
 
@@ -2355,7 +4843,7 @@ mod tests {
 
             let value = fake.get_with_connect(None, connect).unwrap().unwrap();
 
-            assert_eq!(value.expose_secret(), "shim-secret");
+            assert_eq!(value.expose_secret(), b"shim-secret");
             assert_eq!(fake.invocations(), [PROBE_CALL.to_string(), read_call()]);
         }
     }
@@ -2396,13 +4884,11 @@ mod tests {
 
         let error = fake.get(None).unwrap_err();
 
-        let probe_error = SecretSpecError::ProviderOperationFailed(AUTH_REQUIRED_HELP.to_string());
-        assert_eq!(
-            error.to_string(),
-            SecretSpecError::ProviderOperationFailed(crate::error::display_error_chain(
-                &probe_error
-            ))
-            .to_string()
+        let SecretSpecError::SharedProvider(source) = error else {
+            panic!("expected a shared preflight error, got {error:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), SecretSpecError::ProviderOperationFailed(message) if message == AUTH_REQUIRED_HELP)
         );
         assert_eq!(fake.invocations(), [PROBE_CALL]);
     }
@@ -2447,15 +4933,191 @@ mod tests {
 
         assert_eq!(values.len(), 2);
         for field in ["password", "username"] {
-            assert_eq!(values[field].expose_secret(), "shim-secret");
+            assert_eq!(values[field].expose_secret(), b"shim-secret");
         }
         let calls = fake.invocations();
         assert_eq!(calls[0], INJECT_CALL);
-        let mut reads = calls[1..].to_vec();
+        assert_eq!(
+            calls[1],
+            format!(
+                "argv: <item> <list> <--vault> <{VAULT_ID}> <--include-archive> <--format> <json>"
+            )
+        );
+        let mut reads = calls[2..].to_vec();
         reads.sort();
         assert_eq!(
             reads,
             [field_read_call("password"), field_read_call("username")]
         );
+    }
+
+    #[test]
+    fn op_uri_safety_follows_the_allowed_character_set() {
+        assert!(is_op_uri_safe("Prod Vault"));
+        assert!(is_op_uri_safe("my-item_1.v2"));
+        assert!(!is_op_uri_safe(""));
+        assert!(!is_op_uri_safe("team:prod"));
+        assert!(!is_op_uri_safe("a/b"));
+        assert!(!is_op_uri_safe("quote\""));
+    }
+
+    const UNSAFE_ITEM_JSON: &str = r#"{
+        "id": "abc123",
+        "fields": [
+            {"id": "notesPlain", "type": "STRING", "label": "token", "value": "in-section",
+             "section": {"id": "sec1", "label": "Extra"}},
+            {"id": "tok", "type": "CONCEALED", "label": "token", "value": "top-level"},
+            {"id": "other", "type": "STRING", "label": "other", "value": "x"}
+        ]
+    }"#;
+
+    #[test]
+    fn unsafe_names_read_through_item_get_instead_of_op_read() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, _stdin| {
+            let args = command_args(command);
+            observed.lock().unwrap().push(args);
+            Ok(UNSAFE_ITEM_JSON.to_string())
+        }));
+
+        let native = crate::config::NativeAddress {
+            vault: Some("team:prod".to_string()),
+            item: "db/primary".to_string(),
+            field: Some("token".to_string()),
+            ..Default::default()
+        };
+        let value = provider.get(Address::Native(&native)).unwrap().unwrap();
+        assert_eq!(value.expose_secret(), b"top-level");
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            *calls,
+            [[
+                "item",
+                "get",
+                "db/primary",
+                "--vault",
+                "team:prod",
+                "--format",
+                "json"
+            ]]
+        );
+    }
+
+    #[test]
+    fn unsafe_names_select_the_requested_section() {
+        use std::sync::Arc;
+
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(|_, _| Ok(UNSAFE_ITEM_JSON.to_string())));
+
+        let native = crate::config::NativeAddress {
+            item: "db/primary".to_string(),
+            section: Some("extra".to_string()),
+            field: Some("token".to_string()),
+            ..Default::default()
+        };
+        let value = provider.get(Address::Native(&native)).unwrap().unwrap();
+        assert_eq!(value.expose_secret(), b"in-section");
+    }
+
+    #[test]
+    fn unsafe_names_with_missing_item_or_field_resolve_to_none() {
+        use std::sync::Arc;
+
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(|command, _| {
+            if command_args(command).contains(&"gone/item".to_string()) {
+                Err(SecretSpecError::ProviderOperationFailed(
+                    "\"gone/item\" isn't an item".to_string(),
+                ))
+            } else {
+                Ok(UNSAFE_ITEM_JSON.to_string())
+            }
+        }));
+
+        let missing_item = crate::config::NativeAddress {
+            item: "gone/item".to_string(),
+            field: Some("token".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            provider
+                .get(Address::Native(&missing_item))
+                .unwrap()
+                .is_none()
+        );
+
+        let missing_field = crate::config::NativeAddress {
+            item: "db/primary".to_string(),
+            field: Some("nope".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            provider
+                .get(Address::Native(&missing_field))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn get_many_splits_safe_refs_to_inject_and_unsafe_refs_to_item_get() {
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let observed = Arc::clone(&calls);
+        let mut provider = OnePasswordProvider::new(config("onepassword://Personal"));
+        provider.command_override = Some(Arc::new(move |command, stdin| {
+            let args = command_args(command);
+            observed.lock().unwrap().push(args.clone());
+            match args.first().map(String::as_str) {
+                Some("inject") => Ok(stdin
+                    .unwrap()
+                    .replace("{{ op://Personal/One/password }}", "safe-one")
+                    .replace("{{ op://Personal/Two/password }}", "safe-two")),
+                Some("item") => Ok(UNSAFE_ITEM_JSON.to_string()),
+                _ => unreachable!("unexpected mocked command"),
+            }
+        }));
+
+        let one = crate::config::NativeAddress {
+            item: "One".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let two = crate::config::NativeAddress {
+            item: "Two".to_string(),
+            field: Some("password".to_string()),
+            ..Default::default()
+        };
+        let odd = crate::config::NativeAddress {
+            vault: Some("team:prod".to_string()),
+            item: "db/primary".to_string(),
+            field: Some("token".to_string()),
+            ..Default::default()
+        };
+        let results = provider
+            .get_many(&[
+                ("ONE", Address::Native(&one)),
+                ("TWO", Address::Native(&two)),
+                ("ODD", Address::Native(&odd)),
+                ("ODD_COPY", Address::Native(&odd)),
+            ])
+            .unwrap();
+
+        assert!(secret_matches(&results, "ONE", "safe-one"));
+        assert!(secret_matches(&results, "TWO", "safe-two"));
+        assert!(secret_matches(&results, "ODD", "top-level"));
+        assert!(secret_matches(&results, "ODD_COPY", "top-level"));
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one inject plus one item get for the dup");
+        assert_eq!(calls.iter().filter(|a| a[0] == "inject").count(), 1);
+        assert_eq!(calls.iter().filter(|a| a[0] == "item").count(), 1);
     }
 }
