@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 This fork keeps 1Password edits off the command line, skips redundant authentication probes for service accounts and Connect, and stops retrying rate-limited batch reads.
+EJSON reads copy ciphertext snapshots with buffered I/O to avoid filesystem-specific copy delays on ZFS.
 
 ## [0.22.0] - 2026-12-08
 

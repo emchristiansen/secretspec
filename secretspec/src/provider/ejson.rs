@@ -59,6 +59,28 @@ use windows_sys::Win32::System::Threading::{
 const PRIVATE_KEY: &str = "private_key";
 const MAX_EJSON_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+// Use the standard buffered I/O chunk size for snapshot copies.
+const SNAPSHOT_COPY_BUFFER_BYTES: usize = 8 * 1024;
+
+/// Copy the ciphertext through userspace rather than offloading it to the filesystem.
+///
+/// On ZFS, the kernel copy operation took over seven seconds for a 29-byte file
+/// on 2026-12-09, before the EJSON CLI was even started.
+/// A buffered copy preserves the caller's read limit without that filesystem-specific delay.
+fn copy_ciphertext(source: &mut impl Read, destination: &mut impl Write) -> std::io::Result<u64> {
+    let mut copied = 0;
+    let mut buffer = [0; SNAPSHOT_COPY_BUFFER_BYTES];
+    loop {
+        let count = match source.read(&mut buffer) {
+            Ok(0) => return Ok(copied),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        destination.write_all(&buffer[..count])?;
+        copied += count as u64;
+    }
+}
 
 /// URI structural delimiters and path characters that must round-trip as data.
 /// Path separators stay literal, while Windows separators and drive colons are
@@ -663,12 +685,12 @@ impl EjsonProvider {
             ))
         })?;
         let mut limited = source.take(MAX_EJSON_BYTES + 1);
-        let copied = std::io::copy(&mut limited, snapshot.file_mut()).map_err(|error| {
+        let copied = copy_ciphertext(&mut limited, snapshot.file_mut()).map_err(|error| {
             provider_err(format!(
                 "failed to copy EJSON ciphertext into a temporary snapshot: {error}"
             ))
         })?;
-        if copied as u64 > MAX_EJSON_BYTES {
+        if copied > MAX_EJSON_BYTES {
             return Err(provider_err(format!(
                 "ejson file '{}' exceeds the maximum supported size of {MAX_EJSON_BYTES} bytes",
                 self.config.path.display()
@@ -971,6 +993,19 @@ mod tests {
     fn config_from(uri: &str) -> EjsonConfig {
         let url = ProviderUrl::new(Url::parse(uri).unwrap());
         (&url).try_into().unwrap()
+    }
+
+    #[test]
+    fn buffered_ciphertext_copy_preserves_bytes_across_chunks() {
+        let bytes: Vec<u8> = (0..SNAPSHOT_COPY_BUFFER_BYTES * 2 + 1)
+            .map(|index| index as u8)
+            .collect();
+        let mut source = bytes.as_slice();
+        let mut destination = Vec::new();
+        let copied = copy_ciphertext(&mut source, &mut destination).unwrap();
+        assert_eq!(copied, bytes.len() as u64);
+        assert_eq!(destination, bytes);
+        assert!(source.is_empty());
     }
 
     #[test]
